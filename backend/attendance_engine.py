@@ -28,6 +28,7 @@ from face_recognition import (
     extract_motion_sample,
 )
 from trust_engine import (
+    create_trust_freeze_notification_if_needed,
     ensure_trust_and_streak_rows,
     get_student_trust_summary,
     record_late_or_absent_attendance,
@@ -446,10 +447,52 @@ def _handle_student_match(
     det: dict[str, Any],
     liveness: dict[str, Any],
 ) -> dict[str, Any]:
-    """Mark attendance, update Golden Sample, and fetch Trust/Streak summary."""
+    """Mark attendance, enforce Trust Score < 60 freeze, update Golden Sample, and fetch summary."""
     active_class_id = int(class_row["id"])
     student_id = student_entry["student_id"]
     quality = det["quality"]
+
+    pre_summary = get_student_trust_summary(conn, student_id)
+    freeze_msg = (
+        f"{student_entry['name']}, your Trust Score has dropped below "
+        f"{config.TRUST_ALERT_THRESHOLD}. Attendance frozen."
+    )
+    if pre_summary["trust_score"] < config.TRUST_ALERT_THRESHOLD:
+        create_trust_freeze_notification_if_needed(
+            conn=conn,
+            student_id=student_id,
+            class_id=active_class_id,
+            student_name=student_entry["name"],
+            usn=student_entry["usn"],
+            trust_score=pre_summary["trust_score"],
+        )
+        return {
+            "identity_type": "STUDENT",
+            "student_id": student_id,
+            "usn": student_entry["usn"],
+            "name": student_entry["name"],
+            "section": student_entry["section"],
+            "unknown_id": None,
+            "similarity": round(max(0.0, student_sim), 4),
+            "attendance_status": "FROZEN",
+            "action": "TRUST_FROZEN",
+            "attendance_action": "TRUST_FROZEN",
+            "trust_frozen": True,
+            "announce_warning": freeze_msg,
+            "warning": None,
+            "shield_used": False,
+            "golden_sample_updated": False,
+            "trust_score": pre_summary["trust_score"],
+            "current_streak": pre_summary["current_streak"],
+            "available_shields": pre_summary["available_shields"],
+            "is_live": True,
+            "spoof_blocked": False,
+            "liveness": liveness,
+            "bbox": det["bbox"],
+            "landmarks": det["landmarks"],
+            "detection_confidence": det["confidence"],
+            "quality": quality,
+        }
 
     existing_att = conn.execute(
         """
@@ -484,6 +527,43 @@ def _handle_student_match(
                 conn, student_id, active_class_id, "LATE"
             )
             shield_used = bool(penalty["shield_used"])
+            if int(penalty["trust"]["new_score"]) < config.TRUST_ALERT_THRESHOLD:
+                create_trust_freeze_notification_if_needed(
+                    conn=conn,
+                    student_id=student_id,
+                    class_id=active_class_id,
+                    student_name=student_entry["name"],
+                    usn=student_entry["usn"],
+                    trust_score=int(penalty["trust"]["new_score"]),
+                )
+                post_frozen = get_student_trust_summary(conn, student_id)
+                return {
+                    "identity_type": "STUDENT",
+                    "student_id": student_id,
+                    "usn": student_entry["usn"],
+                    "name": student_entry["name"],
+                    "section": student_entry["section"],
+                    "unknown_id": None,
+                    "similarity": round(max(0.0, student_sim), 4),
+                    "attendance_status": "FROZEN",
+                    "action": "TRUST_FROZEN",
+                    "attendance_action": "TRUST_FROZEN",
+                    "trust_frozen": True,
+                    "announce_warning": freeze_msg,
+                    "warning": None,
+                    "shield_used": shield_used,
+                    "golden_sample_updated": False,
+                    "trust_score": post_frozen["trust_score"],
+                    "current_streak": post_frozen["current_streak"],
+                    "available_shields": post_frozen["available_shields"],
+                    "is_live": True,
+                    "spoof_blocked": False,
+                    "liveness": liveness,
+                    "bbox": det["bbox"],
+                    "landmarks": det["landmarks"],
+                    "detection_confidence": det["confidence"],
+                    "quality": quality,
+                }
 
         conn.execute(
             """
@@ -531,6 +611,8 @@ def _handle_student_match(
         "attendance_status": att_status,
         "action": attendance_action,
         "attendance_action": attendance_action,
+        "trust_frozen": False,
+        "announce_warning": None,
         "warning": None,
         "shield_used": shield_used,
         "golden_sample_updated": golden_updated,
@@ -815,6 +897,15 @@ def process_attendance_scan(
                         ),
                     )
 
+                spoof_trust_frozen = bool(
+                    trust_penalty_payload and trust_penalty_payload.get("trust_frozen")
+                )
+                spoof_announce_warning = (
+                    f"{matched_name}, your Trust Score has dropped below {config.TRUST_ALERT_THRESHOLD}. Attendance frozen."
+                    if spoof_trust_frozen
+                    else None
+                )
+
                 results.append(
                     {
                         "identity_type": "SPOOF_BLOCKED",
@@ -830,6 +921,8 @@ def process_attendance_scan(
                         "attendance_action": "PROXY_SPOOF_BLOCKED",
                         "warning": True,
                         "spoof_reason": spoof_reason,
+                        "trust_frozen": spoof_trust_frozen,
+                        "announce_warning": spoof_announce_warning,
                         "shield_used": False,
                         "golden_sample_updated": False,
                         "is_live": False,
@@ -1216,7 +1309,148 @@ def process_attendance_scan(
         response_payload["action"] = "NO_FACE"
         response_payload["warning"] = None
 
+    frozen_det = next((d for d in results if d.get("trust_frozen")), None)
+    response_payload["trust_frozen"] = frozen_det is not None
+    response_payload["announce_warning"] = (
+        frozen_det.get("announce_warning") if frozen_det is not None else None
+    )
+
     return response_payload
+
+
+def authenticate_student_face(
+    conn: sqlite3.Connection,
+    image_b64: Optional[str] = None,
+    images_b64: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Authenticate a student via webcam frame(s) in RAM (registered vs unclaimed UNK-XXXX)."""
+    raw_images: list[str] = []
+    if isinstance(images_b64, list) and images_b64:
+        raw_images = [str(x) for x in images_b64 if x]
+    elif image_b64:
+        raw_images = [str(image_b64)]
+    if not raw_images:
+        raise ValueError("Missing required field: 'image' or 'images'")
+
+    track_history: list[dict[str, float]] = []
+    embeddings: list[np.ndarray] = []
+    primary_frame: Optional[np.ndarray] = None
+    primary_det: Optional[dict[str, Any]] = None
+
+    for idx, b64 in enumerate(raw_images[:5]):
+        frame = decode_base64_frame(b64)
+        detections = detect_faces(frame)
+        if len(detections) == 0:
+            raise ValueError(f"Frame {idx + 1}: No face detected in webcam frame")
+        if len(detections) > 1:
+            raise ValueError(
+                f"Frame {idx + 1}: Multiple faces ({len(detections)}) detected. Please ensure only one face is visible."
+            )
+        det = detections[0]
+        track_history.append(extract_motion_sample(frame, det["bbox"], det["landmarks"]))
+        embeddings.append(extract_embedding(frame, det["face_row"]))
+        if primary_det is None or float(det["quality"]["quality_score"]) >= float(
+            primary_det["quality"]["quality_score"]
+        ):
+            primary_frame = frame
+            primary_det = det
+
+    assert primary_frame is not None and primary_det is not None
+    history_arg = track_history if len(track_history) >= config.LIVENESS_MIN_FRAMES else None
+    liveness = evaluate_liveness(
+        primary_frame,
+        primary_det["bbox"],
+        primary_det["landmarks"],
+        track_history=history_arg,
+    )
+
+    # Reject spoofs (either full multi-frame failure or single-frame spatial spoof flags)
+    spoof_detected = False
+    if liveness.get("verifying"):
+        if liveness.get("flags") or float(liveness.get("liveness_score", 0.0)) < config.LIVENESS_THRESHOLD:
+            spoof_detected = True
+    elif not liveness.get("is_live"):
+        spoof_detected = True
+
+    if spoof_detected:
+        flags = liveness.get("flags") or []
+        spoof_reason = str(liveness.get("spoof_reason") or (flags[0] if flags else "spoof_detected"))
+        return {
+            "status": "SPOOF_BLOCKED",
+            "spoof_reason": spoof_reason,
+            "liveness": liveness,
+        }
+
+    probe_emb = compute_l2_centroid(embeddings)
+    if probe_emb is None:
+        probe_emb = embeddings[0]
+
+    with conn:
+        student_gallery, unknown_gallery = _load_galleries(conn)
+        best_student, student_sim = _match_identity(probe_emb, student_gallery)
+        if best_student is not None and student_sim >= config.MATCH_THRESHOLD:
+            return {
+                "status": "REGISTERED",
+                "student_id": best_student["student_id"],
+                "similarity": round(float(student_sim), 4),
+                "liveness": liveness,
+            }
+
+        best_unknown, unknown_sim = _match_identity(probe_emb, unknown_gallery)
+        now_str = _now_str()
+        if best_unknown is not None and unknown_sim >= config.UNKNOWN_MATCH_THRESHOLD:
+            uid = best_unknown["unknown_id"]
+            conn.execute(
+                """
+                UPDATE unknown_students
+                SET last_seen = ?, detection_count = detection_count + 1
+                WHERE unknown_id = ?
+                """,
+                (now_str, uid),
+            )
+            return {
+                "status": "UNCLAIMED_UNKNOWN",
+                "unknown_id": uid,
+                "similarity": round(float(unknown_sim), 4),
+                "newly_created": False,
+                "liveness": liveness,
+            }
+
+        # Brand-new live unregistered face: mint one ACTIVE UNK-XXXX profile for self-claiming
+        new_uid = _next_unknown_id(conn)
+        qual = float(primary_det["quality"]["quality_score"])
+        enc_blob = encrypt_embedding(probe_emb)
+        conn.execute(
+            """
+            INSERT INTO unknown_students
+                (unknown_id, encrypted_embedding, first_seen, last_seen, detection_count, status)
+            VALUES (?, ?, ?, ?, 1, 'ACTIVE')
+            """,
+            (new_uid, sqlite3.Binary(enc_blob), now_str, now_str),
+        )
+        conn.execute(
+            """
+            INSERT INTO unknown_face_embeddings
+                (unknown_id, encrypted_embedding, quality_score, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (new_uid, sqlite3.Binary(enc_blob), qual, now_str),
+        )
+        conn.execute(
+            """
+            INSERT INTO audit_logs
+                (actor_type, actor_id, action, target_type, target_id, details, created_at)
+            VALUES ('SYSTEM', 'student_portal', 'CREATE_UNKNOWN_PROFILE', 'unknown_students', ?, ?, ?)
+            """,
+            (new_uid, f"Auto-assigned {new_uid} during Student Portal face login.", now_str),
+        )
+        return {
+            "status": "UNCLAIMED_UNKNOWN",
+            "unknown_id": new_uid,
+            "similarity": 1.0,
+            "newly_created": True,
+            "liveness": liveness,
+        }
 
 
 def find_matching_unknown(

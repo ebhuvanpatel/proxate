@@ -396,12 +396,60 @@ def record_spoof_proxy_attempt(
 
     return {
         "trust": trust_result,
+        "trust_frozen": trust_result["new_score"] < config.TRUST_ALERT_THRESHOLD,
         "available_shields": get_available_shields_count(conn, student_id),
     }
 
 
+def create_trust_freeze_notification_if_needed(
+    conn: sqlite3.Connection,
+    student_id: str,
+    class_id: Optional[int],
+    student_name: str,
+    usn: str,
+    trust_score: int,
+) -> bool:
+    """Insert a high-priority TRUST_SCORE_ALERT notification when attendance is frozen (< 60)."""
+    existing = conn.execute(
+        """
+        SELECT 1
+        FROM notifications
+        WHERE student_id = ?
+          AND notification_type = 'TRUST_SCORE_ALERT'
+          AND (class_id = ? OR is_read = 0)
+        LIMIT 1
+        """,
+        (student_id, class_id),
+    ).fetchone()
+    if existing is not None:
+        return False
+
+    now = _now_str()
+    msg = (
+        f"[HIGH PRIORITY] Attendance Frozen for {student_name} ({usn}): "
+        f"Trust Score is {trust_score} (below {config.TRUST_ALERT_THRESHOLD})."
+    )
+    conn.execute(
+        """
+        INSERT INTO notifications
+            (student_id, class_id, channel, notification_type, message, status, created_at)
+        VALUES (?, ?, 'SYSTEM', 'TRUST_SCORE_ALERT', ?, 'PENDING', ?)
+        """,
+        (student_id, class_id, msg, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO audit_logs
+            (actor_type, actor_id, action, target_type, target_id, details, created_at)
+        VALUES ('SYSTEM', 'trust_engine', 'ATTENDANCE_FROZEN_ALERT', 'students', ?, ?, ?)
+        """,
+        (student_id, msg, now),
+    )
+    return True
+
+
 def get_student_trust_summary(conn: sqlite3.Connection, student_id: str) -> dict[str, Any]:
-    """Return current trust score, streak, and available shields for a student."""
+    """Return current trust score, streak, freeze state, and available shields for a student."""
     ensure_trust_and_streak_rows(conn, student_id)
     trust = conn.execute(
         "SELECT score, alert_triggered FROM trust_scores WHERE student_id = ?",
@@ -411,8 +459,10 @@ def get_student_trust_summary(conn: sqlite3.Connection, student_id: str) -> dict
         "SELECT current_streak, longest_streak FROM attendance_streaks WHERE student_id = ?",
         (student_id,),
     ).fetchone()
+    score = int(trust["score"])
     return {
-        "trust_score": int(trust["score"]),
+        "trust_score": score,
+        "trust_frozen": score < config.TRUST_ALERT_THRESHOLD,
         "alert_triggered": bool(trust["alert_triggered"]),
         "current_streak": int(streak["current_streak"]),
         "longest_streak": int(streak["longest_streak"]),

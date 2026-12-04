@@ -20,6 +20,7 @@ if _BACKEND_DIR not in sys.path:
 
 import config  # noqa: E402
 from attendance_engine import (  # noqa: E402
+    authenticate_student_face,
     create_class,
     find_matching_unknown,
     link_unknown_to_student,
@@ -167,6 +168,26 @@ def create_app() -> Flask:
         }
         return jsonify(payload), status_code
 
+    @app.get("/")
+    def index_page():
+        """Serve the Phase 4 Live Classroom Scanner page."""
+        return send_from_directory(str(FRONTEND_DIR), "index.html")
+
+    @app.get("/teacher")
+    def teacher_page():
+        """Serve the Phase 4 Teacher Analytics Dashboard page."""
+        return send_from_directory(str(FRONTEND_DIR), "teacher.html")
+
+    @app.get("/student")
+    def student_page():
+        """Serve the Phase 4 Student Face-Scan Portal page."""
+        return send_from_directory(str(FRONTEND_DIR), "student.html")
+
+    @app.get("/assets/<path:filename>")
+    def frontend_assets(filename: str):
+        """Serve shared frontend static assets."""
+        return send_from_directory(str(FRONTEND_DIR / "assets"), filename)
+
     @app.get("/camera-test")
     def camera_test_page():
         """Serve the standalone webcam test page for live verification."""
@@ -185,6 +206,7 @@ def create_app() -> Flask:
                     s.full_name,
                     s.email,
                     s.section,
+                    s.contact_info,
                     s.original_unknown_id,
                     s.created_at,
                     COALESCE(ts.score, 100) AS trust_score,
@@ -206,7 +228,12 @@ def create_app() -> Flask:
                 ORDER BY s.created_at DESC, s.student_id DESC
                 """
             ).fetchall()
-            return jsonify({"students": [dict(row) for row in rows]}), 200
+            students_list = []
+            for row in rows:
+                item = dict(row)
+                item["trust_frozen"] = int(item["trust_score"]) < config.TRUST_ALERT_THRESHOLD
+                students_list.append(item)
+            return jsonify({"students": students_list}), 200
         finally:
             conn.close()
 
@@ -253,6 +280,15 @@ def create_app() -> Flask:
         name = str(data.get("name") or data.get("full_name") or "").strip()
         email = str(data.get("email") or "").strip() or None
         section = str(data.get("section") or "").strip() or None
+        contact_info = (
+            str(
+                data.get("contact_info")
+                or data.get("telegram_chat_id")
+                or data.get("phone")
+                or ""
+            ).strip()
+            or None
+        )
         explicit_unknown_id = str(data.get("unknown_id") or "").strip().upper() or None
         images = data.get("images")
 
@@ -343,10 +379,10 @@ def create_app() -> Flask:
             with conn:
                 conn.execute(
                     """
-                    INSERT INTO students (student_id, usn, full_name, email, section, consent_given)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO students (student_id, usn, full_name, email, section, contact_info, consent_given)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (student_id, usn, name, email, section, consent_given),
+                    (student_id, usn, name, email, section, contact_info, consent_given),
                 )
 
                 for i, item in enumerate(extracted):
@@ -429,6 +465,7 @@ def create_app() -> Flask:
                             "name": name,
                             "email": email,
                             "section": section,
+                            "contact_info": contact_info,
                             **trust_summary,
                         },
                         "embeddings_stored": len(extracted),
@@ -764,29 +801,144 @@ def create_app() -> Flask:
         finally:
             conn.close()
 
+    def _resolve_student_row(conn: sqlite3.Connection, identifier: str) -> sqlite3.Row | None:
+        ident = identifier.strip()
+        return conn.execute(
+            """
+            SELECT *
+            FROM students
+            WHERE student_id = ? OR UPPER(usn) = UPPER(?)
+            LIMIT 1
+            """,
+            (ident, ident),
+        ).fetchone()
+
+    def _build_student_profile_payload(
+        conn: sqlite3.Connection,
+        student_row: sqlite3.Row,
+    ) -> dict[str, Any]:
+        sid = student_row["student_id"]
+        trust_summary = get_student_trust_summary(conn, sid)
+
+        history_rows = conn.execute(
+            """
+            SELECT id, class_id, delta, previous_score, new_score, reason, created_at
+            FROM trust_score_history
+            WHERE student_id = ?
+            ORDER BY id DESC
+            LIMIT 50
+            """,
+            (sid,),
+        ).fetchall()
+
+        shield_rows = conn.execute(
+            """
+            SELECT id, earned_at, earned_from_streak, status, used_for_class_id, used_at
+            FROM consistency_shields
+            WHERE student_id = ?
+            ORDER BY id DESC
+            """,
+            (sid,),
+        ).fetchall()
+
+        att_rows = conn.execute(
+            """
+            SELECT
+                a.id AS attendance_id,
+                a.class_id,
+                c.subject_name,
+                c.class_date,
+                c.start_time,
+                a.status,
+                a.first_detected_at,
+                a.last_detected_at,
+                a.confidence,
+                a.shield_used,
+                a.notes
+            FROM attendance a
+            JOIN classes c ON c.id = a.class_id
+            WHERE a.identity_type = 'STUDENT' AND a.identity_id = ?
+            ORDER BY c.class_date DESC, c.start_time DESC, a.id DESC
+            """,
+            (sid,),
+        ).fetchall()
+
+        att_list = [dict(r) for r in att_rows]
+        total_classes = len(att_list)
+        present_count = sum(1 for r in att_list if r["status"] == "PRESENT")
+        late_count = sum(1 for r in att_list if r["status"] == "LATE")
+        absent_count = sum(1 for r in att_list if r["status"] == "ABSENT")
+        excused_count = sum(1 for r in att_list if r["status"] == "EXCUSED")
+        attended = present_count + late_count + excused_count
+        att_pct = round((attended / total_classes) * 100.0, 1) if total_classes > 0 else 0.0
+
+        return {
+            "student_id": sid,
+            "usn": student_row["usn"],
+            "name": student_row["full_name"],
+            "full_name": student_row["full_name"],
+            "email": student_row["email"],
+            "section": student_row["section"],
+            "contact_info": student_row["contact_info"],
+            "original_unknown_id": student_row["original_unknown_id"],
+            "created_at": student_row["created_at"],
+            "streak_target": config.STREAK_FOR_SHIELD,
+            **trust_summary,
+            "trust_history": [dict(r) for r in history_rows],
+            "shields": [dict(r) for r in shield_rows],
+            "attendance_percentage": att_pct,
+            "attendance_stats": {
+                "total_classes": total_classes,
+                "present_count": present_count,
+                "late_count": late_count,
+                "absent_count": absent_count,
+                "excused_count": excused_count,
+                "attendance_percentage": att_pct,
+            },
+            "attendance_history": att_list,
+        }
+
     @app.post("/api/students/link-unknown")
     def api_link_unknown():
-        """Manual or biometric Time-Machine merge from UNK-XXXX to an enrolled student."""
+        """Manual, zero-camera, or biometric Time-Machine merge from UNK-XXXX to a student."""
         data = request.get_json(silent=True) or {}
         unknown_id = str(data.get("unknown_id") or "").strip().upper() or None
         student_id = str(data.get("student_id") or "").strip().upper() or None
         usn = str(data.get("usn") or "").strip().upper() or None
+        name = str(data.get("name") or data.get("full_name") or "").strip()
+        email = str(data.get("email") or "").strip() or None
+        section = str(data.get("section") or "").strip() or None
+        contact_info = (
+            str(
+                data.get("contact_info")
+                or data.get("telegram_chat_id")
+                or data.get("phone")
+                or ""
+            ).strip()
+            or None
+        )
         image_b64 = data.get("image")
 
         conn = get_db_connection()
         try:
+            created_student = False
             if not student_id and usn:
                 s_row = conn.execute(
                     "SELECT student_id FROM students WHERE usn = ?",
                     (usn,),
                 ).fetchone()
-                if s_row is None:
-                    return jsonify({"error": f"Student with USN '{usn}' not found"}), 404
-                student_id = s_row["student_id"]
+                if s_row is not None:
+                    student_id = s_row["student_id"]
 
-            if not student_id:
+            if not student_id and not (usn and name):
                 return (
-                    jsonify({"error": "Provide 'student_id' or 'usn' to link to"}),
+                    jsonify(
+                        {
+                            "error": (
+                                "Provide 'student_id', an existing 'usn', or both 'name' and 'usn' to create and link"
+                            )
+                        }
+                    ),
                     400,
                 )
 
@@ -821,21 +973,68 @@ def create_app() -> Flask:
                 if matched_pair is None:
                     return (
                         jsonify(
-                            {"error": "No active UNK-XXXX profile matched this face (>= 0.50)"}
+                            {"error": "No active UNK-XXXX profile matched this face"}
                         ),
                         404,
                     )
                 unknown_id, matched_similarity = matched_pair
 
             with conn:
+                if not student_id:
+                    student_id = _next_student_id(conn)
+                    conn.execute(
+                        """
+                        INSERT INTO students (
+                            student_id, usn, full_name, email, section, contact_info, consent_given
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, 1)
+                        """,
+                        (student_id, usn, name, email, section, contact_info),
+                    )
+                    ensure_trust_and_streak_rows(conn, student_id)
+                    conn.execute(
+                        """
+                        INSERT INTO audit_logs (actor_type, actor_id, action, target_type, target_id, details)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            "TEACHER",
+                            "api_link_unknown",
+                            "ENROLL_STUDENT",
+                            "students",
+                            student_id,
+                            f"Created student {usn} ({name}) during Time-Machine link from {unknown_id}.",
+                        ),
+                    )
+                    created_student = True
+                elif contact_info:
+                    conn.execute(
+                        """
+                        UPDATE students
+                        SET contact_info = COALESCE(NULLIF(contact_info, ''), ?)
+                        WHERE student_id = ?
+                        """,
+                        (contact_info, student_id),
+                    )
+
                 result = link_unknown_to_student(
                     conn,
                     unknown_id=unknown_id,
                     student_id=student_id,
                     actor_id="api_link_unknown",
                 )
+                s_row_after = _resolve_student_row(conn, student_id)
+                profile = (
+                    _build_student_profile_payload(conn, s_row_after)
+                    if s_row_after is not None
+                    else None
+                )
+
             if matched_similarity is not None:
                 result["matched_similarity"] = round(matched_similarity, 4)
+            result["created_student"] = created_student
+            if profile is not None:
+                result["profile"] = profile
 
             return jsonify({"message": "Time-Machine link completed", **result}), 200
         except ValueError as exc:
@@ -843,21 +1042,283 @@ def create_app() -> Flask:
         finally:
             conn.close()
 
-    @app.get("/api/notifications")
-    def api_list_notifications():
-        """List recent trust score alerts and consistency shield notifications."""
+    @app.get("/api/teacher/overview")
+    def api_teacher_overview():
+        """Return KPIs for the Teacher Analytics Dashboard."""
+        today_str = datetime.now().strftime("%Y-%m-%d")
         conn = get_db_connection()
         try:
-            rows = conn.execute(
+            registered_students = conn.execute(
+                "SELECT COUNT(*) FROM students"
+            ).fetchone()[0]
+            today_present = conn.execute(
                 """
-                SELECT n.*, s.usn, s.full_name
+                SELECT COUNT(*)
+                FROM attendance a
+                JOIN classes c ON c.id = a.class_id
+                WHERE c.class_date = ? AND a.status = 'PRESENT'
+                """,
+                (today_str,),
+            ).fetchone()[0]
+            today_late = conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM attendance a
+                JOIN classes c ON c.id = a.class_id
+                WHERE c.class_date = ? AND a.status = 'LATE'
+                """,
+                (today_str,),
+            ).fetchone()[0]
+            active_unknowns = conn.execute(
+                "SELECT COUNT(*) FROM unknown_students WHERE status = 'ACTIVE'"
+            ).fetchone()[0]
+            unread_alerts = conn.execute(
+                "SELECT COUNT(*) FROM notifications WHERE is_read = 0"
+            ).fetchone()[0]
+            blocked_spoof_attempts = conn.execute(
+                "SELECT COUNT(*) FROM audit_logs WHERE action = 'PROXY_SPOOF_BLOCKED'"
+            ).fetchone()[0]
+
+            return (
+                jsonify(
+                    {
+                        "date": today_str,
+                        "registered_students": int(registered_students),
+                        "today_present": int(today_present),
+                        "today_late": int(today_late),
+                        "active_unknowns": int(active_unknowns),
+                        "unread_alerts": int(unread_alerts),
+                        "blocked_spoof_attempts": int(blocked_spoof_attempts),
+                    }
+                ),
+                200,
+            )
+        finally:
+            conn.close()
+
+    @app.post("/api/student/face-login")
+    def api_student_face_login():
+        """Authenticate a student via webcam frame(s) in RAM."""
+        data = request.get_json(silent=True) or {}
+        conn = get_db_connection()
+        try:
+            auth_res = authenticate_student_face(
+                conn,
+                image_b64=data.get("image"),
+                images_b64=data.get("images"),
+            )
+            if auth_res["status"] == "SPOOF_BLOCKED":
+                return jsonify(auth_res), 403
+
+            if auth_res["status"] == "REGISTERED":
+                s_row = _resolve_student_row(conn, auth_res["student_id"])
+                if s_row is None:
+                    return jsonify({"error": "Matched student record not found"}), 404
+                profile = _build_student_profile_payload(conn, s_row)
+                return (
+                    jsonify(
+                        {
+                            "status": "REGISTERED",
+                            "similarity": auth_res["similarity"],
+                            "liveness": auth_res["liveness"],
+                            "profile": profile,
+                            **profile,
+                        }
+                    ),
+                    200,
+                )
+
+            return jsonify(auth_res), 200
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        finally:
+            conn.close()
+
+    @app.get("/api/students/<student_id>/profile")
+    def api_get_student_profile(student_id: str):
+        """Return full student profile, trust history, streak armor, and attendance history."""
+        conn = get_db_connection()
+        try:
+            s_row = _resolve_student_row(conn, student_id)
+            if s_row is None:
+                return jsonify({"error": f"Student '{student_id}' not found"}), 404
+            profile = _build_student_profile_payload(conn, s_row)
+            return jsonify(profile), 200
+        finally:
+            conn.close()
+
+    @app.put("/api/students/<student_id>/profile")
+    def api_update_student_profile(student_id: str):
+        """Update editable student profile fields (name, usn, contact_info, section, email)."""
+        data = request.get_json(silent=True) or {}
+        conn = get_db_connection()
+        try:
+            s_row = _resolve_student_row(conn, student_id)
+            if s_row is None:
+                return jsonify({"error": f"Student '{student_id}' not found"}), 404
+
+            sid = s_row["student_id"]
+            new_name = (
+                str(data.get("name") or data.get("full_name")).strip()
+                if ("name" in data or "full_name" in data)
+                else s_row["full_name"]
+            )
+            new_usn = (
+                str(data.get("usn")).strip().upper()
+                if "usn" in data
+                else s_row["usn"]
+            )
+            new_contact = (
+                str(data.get("contact_info") or "").strip() or None
+                if "contact_info" in data
+                else s_row["contact_info"]
+            )
+            new_section = (
+                str(data.get("section") or "").strip() or None
+                if "section" in data
+                else s_row["section"]
+            )
+            new_email = (
+                str(data.get("email") or "").strip() or None
+                if "email" in data
+                else s_row["email"]
+            )
+
+            if not new_name:
+                return jsonify({"error": "'name' cannot be empty"}), 400
+            if not new_usn:
+                return jsonify({"error": "'usn' cannot be empty"}), 400
+
+            if new_usn != s_row["usn"]:
+                conflict = conn.execute(
+                    "SELECT student_id FROM students WHERE usn = ? AND student_id != ?",
+                    (new_usn, sid),
+                ).fetchone()
+                if conflict is not None:
+                    return jsonify({"error": f"USN '{new_usn}' is already assigned to another student"}), 409
+
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE students
+                    SET full_name = ?, usn = ?, contact_info = ?, section = ?, email = ?
+                    WHERE student_id = ?
+                    """,
+                    (new_name, new_usn, new_contact, new_section, new_email, sid),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO audit_logs (actor_type, actor_id, action, target_type, target_id, details)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "SYSTEM",
+                        "api_student_profile",
+                        "UPDATE_STUDENT_PROFILE",
+                        "students",
+                        sid,
+                        f"Updated profile for {sid}: usn={new_usn}, name={new_name}.",
+                    ),
+                )
+
+            updated_row = _resolve_student_row(conn, sid)
+            assert updated_row is not None
+            return jsonify(_build_student_profile_payload(conn, updated_row)), 200
+        finally:
+            conn.close()
+
+    @app.get("/api/notifications")
+    def api_list_notifications():
+        """List recent trust score alerts, spoof alerts, and consistency shield notifications."""
+        unread_only = str(request.args.get("unread_only") or "").strip() in ("1", "true", "yes")
+        conn = get_db_connection()
+        try:
+            where = "WHERE n.is_read = 0" if unread_only else ""
+            rows = conn.execute(
+                f"""
+                SELECT n.*, s.usn, s.full_name, s.contact_info
                 FROM notifications n
                 LEFT JOIN students s ON s.student_id = n.student_id
+                {where}
                 ORDER BY n.id DESC
                 LIMIT 50
                 """
             ).fetchall()
-            return jsonify({"notifications": [dict(row) for row in rows]}), 200
+            items = []
+            for row in rows:
+                item = dict(row)
+                item["is_read"] = bool(item.get("is_read", 0))
+                items.append(item)
+            return jsonify({"notifications": items}), 200
+        finally:
+            conn.close()
+
+    @app.post("/api/notifications/<int:notif_id>/read")
+    def api_mark_notification_read(notif_id: int):
+        """Mark a notification as read."""
+        conn = get_db_connection()
+        try:
+            existing = conn.execute(
+                "SELECT id FROM notifications WHERE id = ?",
+                (notif_id,),
+            ).fetchone()
+            if existing is None:
+                return jsonify({"error": f"Notification {notif_id} not found"}), 404
+
+            with conn:
+                conn.execute(
+                    "UPDATE notifications SET is_read = 1 WHERE id = ?",
+                    (notif_id,),
+                )
+            row = conn.execute(
+                """
+                SELECT n.*, s.usn, s.full_name, s.contact_info
+                FROM notifications n
+                LEFT JOIN students s ON s.student_id = n.student_id
+                WHERE n.id = ?
+                """,
+                (notif_id,),
+            ).fetchone()
+            item = dict(row)
+            item["is_read"] = bool(item.get("is_read", 0))
+            return jsonify({"notification": item}), 200
+        finally:
+            conn.close()
+
+    @app.get("/api/audit-logs")
+    def api_list_audit_logs():
+        """Return security and system audit logs ordered newest first."""
+        raw_limit = request.args.get("limit", "100")
+        try:
+            limit = max(1, min(500, int(raw_limit)))
+        except ValueError:
+            limit = 100
+        action_filter = str(request.args.get("action") or "").strip().upper() or None
+
+        conn = get_db_connection()
+        try:
+            if action_filter:
+                rows = conn.execute(
+                    """
+                    SELECT *
+                    FROM audit_logs
+                    WHERE action = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (action_filter, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT *
+                    FROM audit_logs
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+            return jsonify({"audit_logs": [dict(row) for row in rows]}), 200
         finally:
             conn.close()
 

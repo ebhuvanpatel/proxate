@@ -130,6 +130,23 @@ def _apply_migrations(conn: sqlite3.Connection) -> None:
             ),
         )
 
+    # Migration v5: students.contact_info + notifications.is_read
+    student_cols = _table_columns(conn, "students")
+    if "contact_info" not in student_cols:
+        conn.execute("ALTER TABLE students ADD COLUMN contact_info TEXT")
+
+    notif_cols = _table_columns(conn, "notifications")
+    if "is_read" not in notif_cols:
+        conn.execute(
+            "ALTER TABLE notifications ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0 CHECK (is_read IN (0, 1))"
+        )
+
+    if 5 not in applied:
+        conn.execute(
+            "INSERT INTO schema_migrations (version, description) VALUES (?, ?)",
+            (5, "Add students.contact_info and notifications.is_read columns"),
+        )
+
 
 def _decode_vec_safe(blob: bytes) -> Optional[np.ndarray]:
     if not blob or not config.BIOMETRIC_ENCRYPTION_KEY:

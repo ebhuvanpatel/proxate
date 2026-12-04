@@ -83,7 +83,7 @@ TRUST_PENALTY_ABSENT: int = -5
 TRUST_PENALTY_SPOOF_OR_LOW_CONF: int = -10
 
 # Schema migration version
-SCHEMA_VERSION: int = 4
+SCHEMA_VERSION: int = 5
 
 # Default seeded teacher account
 DEFAULT_ADMIN_USERNAME: str = os.getenv("DEFAULT_ADMIN_USERNAME", "admin")
