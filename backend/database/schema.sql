@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS students (
     section TEXT,
     telegram_chat_id TEXT,
     phone TEXT,
+    contact_info TEXT,
+    password_hash TEXT,
     original_unknown_id TEXT REFERENCES unknown_students(unknown_id) ON DELETE SET NULL,
     consent_given INTEGER NOT NULL DEFAULT 0 CHECK (consent_given IN (0, 1)),
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -161,6 +163,7 @@ CREATE TABLE IF NOT EXISTS notifications (
     notification_type TEXT NOT NULL,
     message TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'SENT', 'FAILED', 'SKIPPED')),
+    is_read INTEGER NOT NULL DEFAULT 0 CHECK (is_read IN (0, 1)),
     error_message TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     sent_at TEXT

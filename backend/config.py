@@ -78,12 +78,12 @@ STREAK_FOR_SHIELD: int = 10
 
 # Trust score adjustments
 TRUST_REWARD_ON_TIME: int = 1
-TRUST_PENALTY_LATE: int = -2
+TRUST_PENALTY_LATE: int = 0
 TRUST_PENALTY_ABSENT: int = -5
 TRUST_PENALTY_SPOOF_OR_LOW_CONF: int = -10
 
 # Schema migration version
-SCHEMA_VERSION: int = 5
+SCHEMA_VERSION: int = 6
 
 # Default seeded teacher account
 DEFAULT_ADMIN_USERNAME: str = os.getenv("DEFAULT_ADMIN_USERNAME", "admin")

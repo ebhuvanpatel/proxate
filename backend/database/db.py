@@ -147,6 +147,17 @@ def _apply_migrations(conn: sqlite3.Connection) -> None:
             (5, "Add students.contact_info and notifications.is_read columns"),
         )
 
+    # Migration v6: students.password_hash for student credential login
+    student_cols = _table_columns(conn, "students")
+    if "password_hash" not in student_cols:
+        conn.execute("ALTER TABLE students ADD COLUMN password_hash TEXT")
+
+    if 6 not in applied:
+        conn.execute(
+            "INSERT INTO schema_migrations (version, description) VALUES (?, ?)",
+            (6, "Add students.password_hash column for student credential login"),
+        )
+
 
 def _decode_vec_safe(blob: bytes) -> Optional[np.ndarray]:
     if not blob or not config.BIOMETRIC_ENCRYPTION_KEY:

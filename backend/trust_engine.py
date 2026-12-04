@@ -287,7 +287,7 @@ def record_late_or_absent_attendance(
     class_id: int,
     event_type: str,
 ) -> dict[str, Any]:
-    """Apply late/absence/anomaly penalty (auto-protected by Consistency Shield when eligible)."""
+    """Handle late/absence penalties (strictly -5 for ABSENT unless shielded; LATE protects/resets streak with 0 trust deduction)."""
     ensure_trust_and_streak_rows(conn, student_id)
     now = _now_str()
 
@@ -304,14 +304,32 @@ def record_late_or_absent_attendance(
         raise ValueError(f"Unsupported penalty event_type: {event_type}")
 
     delta, reason, allow_shield = penalty_map[event_type]
-    trust_result = adjust_trust_score(
-        conn,
-        student_id=student_id,
-        delta=delta,
-        reason=reason,
-        class_id=class_id,
-        allow_shield=allow_shield,
-    )
+
+    if delta == 0:
+        row = conn.execute(
+            "SELECT score, alert_triggered FROM trust_scores WHERE student_id = ?",
+            (student_id,),
+        ).fetchone()
+        score = int(row["score"])
+        shield_id = try_consume_shield(conn, student_id, class_id, reason) if allow_shield else None
+        trust_result = {
+            "previous_score": score,
+            "new_score": score,
+            "delta": 0,
+            "shield_used": shield_id is not None,
+            "shield_id": shield_id,
+            "alert_triggered": bool(row["alert_triggered"]),
+            "notification_created": False,
+        }
+    else:
+        trust_result = adjust_trust_score(
+            conn,
+            student_id=student_id,
+            delta=delta,
+            reason=reason,
+            class_id=class_id,
+            allow_shield=allow_shield,
+        )
 
     streak_row = conn.execute(
         "SELECT current_streak, longest_streak FROM attendance_streaks WHERE student_id = ?",

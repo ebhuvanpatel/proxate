@@ -493,6 +493,13 @@ tr.clickable-row:hover {
   font-weight: 600;
 }
 
+.alert-unrecognized {
+  background: rgba(20, 184, 166, 0.14);
+  border: 1px solid rgba(20, 184, 166, 0.55);
+  color: #99f6e4;
+  font-weight: 600;
+}
+
 /* Progress / Gauge */
 .meter-track {
   width: 100%;

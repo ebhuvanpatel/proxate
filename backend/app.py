@@ -12,6 +12,8 @@ from typing import Any
 import numpy as np
 from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
+from werkzeug.exceptions import HTTPException
+from werkzeug.security import check_password_hash, generate_password_hash
 
 # Ensure `backend/` is importable whether launched from `proxate/` or `proxate/backend/`
 _BACKEND_DIR = str(Path(__file__).resolve().parent)
@@ -21,6 +23,7 @@ if _BACKEND_DIR not in sys.path:
 import config  # noqa: E402
 from attendance_engine import (  # noqa: E402
     authenticate_student_face,
+    clear_student_tracks,
     create_class,
     find_matching_unknown,
     link_unknown_to_student,
@@ -78,6 +81,12 @@ def _next_student_id(conn: sqlite3.Connection) -> str:
     return f"STU_{next_num:03d}"
 
 
+def _json_dict() -> dict[str, Any]:
+    """Safely parse a JSON request body as a dict (returns {} on invalid/non-dict payloads)."""
+    payload = request.get_json(silent=True)
+    return payload if isinstance(payload, dict) else {}
+
+
 def _classify_similarity(similarity: float) -> tuple[str, bool, bool]:
     """Map cosine similarity to (status, matched, needs_review)."""
     if similarity >= config.SIMILARITY_HIGH_CONFIDENCE:
@@ -102,6 +111,18 @@ def create_app() -> Flask:
 
     # Auto-download (if missing) and load YuNet + SFace ONNX singletons on startup
     initialize_models()
+
+    @app.errorhandler(HTTPException)
+    def handle_http_exception(exc: HTTPException):
+        if request.path.startswith("/api/"):
+            return jsonify({"error": exc.description or exc.name}), exc.code or 400
+        return exc
+
+    @app.errorhandler(Exception)
+    def handle_unexpected_exception(exc: Exception):
+        if request.path.startswith("/api/"):
+            return jsonify({"error": f"Internal server error: {exc}"}), 500
+        return jsonify({"error": "Internal server error"}), 500
 
     @app.get("/api/health")
     def health_check():
@@ -275,11 +296,13 @@ def create_app() -> Flask:
     @app.post("/api/students/enroll")
     def enroll_student():
         """Enroll a student from 1-5 webcam frames, with optional/auto Time-Machine linking."""
-        data = request.get_json(silent=True) or {}
+        data = _json_dict()
         usn = str(data.get("usn", "")).strip().upper()
         name = str(data.get("name") or data.get("full_name") or "").strip()
         email = str(data.get("email") or "").strip() or None
         section = str(data.get("section") or "").strip() or None
+        raw_password = str(data.get("password") or "").strip()
+        password_hash = generate_password_hash(raw_password) if raw_password else None
         contact_info = (
             str(
                 data.get("contact_info")
@@ -379,10 +402,10 @@ def create_app() -> Flask:
             with conn:
                 conn.execute(
                     """
-                    INSERT INTO students (student_id, usn, full_name, email, section, contact_info, consent_given)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO students (student_id, usn, full_name, email, section, contact_info, password_hash, consent_given)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (student_id, usn, name, email, section, contact_info, consent_given),
+                    (student_id, usn, name, email, section, contact_info, password_hash, consent_given),
                 )
 
                 for i, item in enumerate(extracted):
@@ -606,7 +629,7 @@ def create_app() -> Flask:
     @app.post("/api/classes")
     def api_create_class():
         """Create a scheduled or active class session."""
-        data = request.get_json(silent=True) or {}
+        data = _json_dict()
         subject_name = str(data.get("subject_name") or data.get("subject") or "").strip()
         if not subject_name:
             return jsonify({"error": "Missing required field: 'subject_name'"}), 400
@@ -652,7 +675,7 @@ def create_app() -> Flask:
     @app.post("/api/attendance/scan")
     def api_attendance_scan():
         """Unified live scan: recognition + Auto-ID + attendance + golden sample + trust/shields."""
-        data = request.get_json(silent=True) or {}
+        data = _json_dict()
         image_b64 = data.get("image")
         if not image_b64:
             return jsonify({"error": "Missing required field: 'image'"}), 400
@@ -803,7 +826,7 @@ def create_app() -> Flask:
 
     def _resolve_student_row(conn: sqlite3.Connection, identifier: str) -> sqlite3.Row | None:
         ident = identifier.strip()
-        return conn.execute(
+        row = conn.execute(
             """
             SELECT *
             FROM students
@@ -812,6 +835,18 @@ def create_app() -> Flask:
             """,
             (ident, ident),
         ).fetchone()
+        if row is None and ident.isdigit():
+            num = int(ident)
+            row = conn.execute(
+                """
+                SELECT *
+                FROM students
+                WHERE student_id = ? OR rowid = ?
+                LIMIT 1
+                """,
+                (f"STU_{num:03d}", num),
+            ).fetchone()
+        return row
 
     def _build_student_profile_payload(
         conn: sqlite3.Connection,
@@ -880,6 +915,7 @@ def create_app() -> Flask:
             "email": student_row["email"],
             "section": student_row["section"],
             "contact_info": student_row["contact_info"],
+            "has_password": bool(student_row["password_hash"]) if "password_hash" in student_row.keys() else False,
             "original_unknown_id": student_row["original_unknown_id"],
             "created_at": student_row["created_at"],
             "streak_target": config.STREAK_FOR_SHIELD,
@@ -901,13 +937,15 @@ def create_app() -> Flask:
     @app.post("/api/students/link-unknown")
     def api_link_unknown():
         """Manual, zero-camera, or biometric Time-Machine merge from UNK-XXXX to a student."""
-        data = request.get_json(silent=True) or {}
+        data = _json_dict()
         unknown_id = str(data.get("unknown_id") or "").strip().upper() or None
         student_id = str(data.get("student_id") or "").strip().upper() or None
         usn = str(data.get("usn") or "").strip().upper() or None
         name = str(data.get("name") or data.get("full_name") or "").strip()
         email = str(data.get("email") or "").strip() or None
         section = str(data.get("section") or "").strip() or None
+        raw_password = str(data.get("password") or "").strip()
+        password_hash = generate_password_hash(raw_password) if raw_password else None
         contact_info = (
             str(
                 data.get("contact_info")
@@ -985,11 +1023,11 @@ def create_app() -> Flask:
                     conn.execute(
                         """
                         INSERT INTO students (
-                            student_id, usn, full_name, email, section, contact_info, consent_given
+                            student_id, usn, full_name, email, section, contact_info, password_hash, consent_given
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, 1)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, 1)
                         """,
-                        (student_id, usn, name, email, section, contact_info),
+                        (student_id, usn, name, email, section, contact_info, password_hash),
                     )
                     ensure_trust_and_streak_rows(conn, student_id)
                     conn.execute(
@@ -1007,15 +1045,21 @@ def create_app() -> Flask:
                         ),
                     )
                     created_student = True
-                elif contact_info:
-                    conn.execute(
-                        """
-                        UPDATE students
-                        SET contact_info = COALESCE(NULLIF(contact_info, ''), ?)
-                        WHERE student_id = ?
-                        """,
-                        (contact_info, student_id),
-                    )
+                elif contact_info or password_hash:
+                    if contact_info:
+                        conn.execute(
+                            """
+                            UPDATE students
+                            SET contact_info = COALESCE(NULLIF(contact_info, ''), ?)
+                            WHERE student_id = ?
+                            """,
+                            (contact_info, student_id),
+                        )
+                    if password_hash:
+                        conn.execute(
+                            "UPDATE students SET password_hash = COALESCE(password_hash, ?) WHERE student_id = ?",
+                            (password_hash, student_id),
+                        )
 
                 result = link_unknown_to_student(
                     conn,
@@ -1099,7 +1143,7 @@ def create_app() -> Flask:
     @app.post("/api/student/face-login")
     def api_student_face_login():
         """Authenticate a student via webcam frame(s) in RAM."""
-        data = request.get_json(silent=True) or {}
+        data = _json_dict()
         conn = get_db_connection()
         try:
             auth_res = authenticate_student_face(
@@ -1134,6 +1178,143 @@ def create_app() -> Flask:
         finally:
             conn.close()
 
+    @app.post("/api/student/credential-login")
+    def api_student_credential_login():
+        """Authenticate a student using USN (or student_id) and password."""
+        data = _json_dict()
+        identifier = str(
+            data.get("usn") or data.get("student_id") or data.get("identifier") or ""
+        ).strip()
+        password = str(data.get("password") or "")
+
+        if not identifier or not password:
+            return jsonify({"error": "Both 'usn' and 'password' are required"}), 400
+
+        conn = get_db_connection()
+        try:
+            s_row = _resolve_student_row(conn, identifier)
+            if s_row is None:
+                return jsonify({"error": "Invalid USN or password"}), 401
+
+            stored_hash = s_row["password_hash"] if "password_hash" in s_row.keys() else None
+            if not stored_hash:
+                return (
+                    jsonify(
+                        {
+                            "error": (
+                                "Password not set for this account. Please sign in with Face first and set a password in your profile."
+                            )
+                        }
+                    ),
+                    401,
+                )
+
+            if not check_password_hash(stored_hash, password):
+                return jsonify({"error": "Invalid USN or password"}), 401
+
+            sid = s_row["student_id"]
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO audit_logs (actor_type, actor_id, action, target_type, target_id, details)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "SYSTEM",
+                        "api_credential_login",
+                        "STUDENT_CREDENTIAL_LOGIN",
+                        "students",
+                        sid,
+                        f"Student {s_row['usn']} ({sid}) signed in with credentials.",
+                    ),
+                )
+
+            profile = _build_student_profile_payload(conn, s_row)
+            return (
+                jsonify(
+                    {
+                        "status": "REGISTERED",
+                        "login_method": "CREDENTIALS",
+                        "profile": profile,
+                        **profile,
+                    }
+                ),
+                200,
+            )
+        finally:
+            conn.close()
+
+    def _erase_student_record(student_id: str):
+        """Delete a student and clean up all dependent rows with a STUDENT_ERASED audit log."""
+        conn = get_db_connection()
+        try:
+            s_row = _resolve_student_row(conn, student_id)
+            if s_row is None:
+                return jsonify({"error": f"Student '{student_id}' not found"}), 404
+
+            sid = s_row["student_id"]
+            usn = s_row["usn"]
+            full_name = s_row["full_name"]
+
+            with conn:
+                conn.execute(
+                    "UPDATE unknown_students SET merged_to_student_id = NULL WHERE merged_to_student_id = ?",
+                    (sid,),
+                )
+                conn.execute(
+                    "DELETE FROM face_embeddings WHERE identity_type = 'STUDENT' AND identity_id = ?",
+                    (sid,),
+                )
+                deleted_att = conn.execute(
+                    "DELETE FROM attendance WHERE identity_type = 'STUDENT' AND identity_id = ?",
+                    (sid,),
+                ).rowcount
+                conn.execute("DELETE FROM notifications WHERE student_id = ?", (sid,))
+                conn.execute("DELETE FROM consistency_shields WHERE student_id = ?", (sid,))
+                conn.execute("DELETE FROM attendance_streaks WHERE student_id = ?", (sid,))
+                conn.execute("DELETE FROM trust_score_history WHERE student_id = ?", (sid,))
+                conn.execute("DELETE FROM trust_scores WHERE student_id = ?", (sid,))
+                conn.execute("DELETE FROM students WHERE student_id = ?", (sid,))
+                conn.execute(
+                    """
+                    INSERT INTO audit_logs (actor_type, actor_id, action, target_type, target_id, details)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "TEACHER",
+                        "api_erase_student",
+                        "STUDENT_ERASED",
+                        "students",
+                        sid,
+                        f"Erased student {usn} ({full_name}, {sid}) and cleaned {int(deleted_att)} attendance record(s).",
+                    ),
+                )
+
+            clear_student_tracks(sid)
+            return (
+                jsonify(
+                    {
+                        "message": f"Student {usn} ({full_name}) erased",
+                        "student_id": sid,
+                        "usn": usn,
+                        "deleted_attendance_count": int(deleted_att),
+                    }
+                ),
+                200,
+            )
+        finally:
+            conn.close()
+
+    @app.delete("/api/students/<student_id>")
+    def api_delete_student(student_id: str):
+        """Erase a student and all dependent records."""
+        return _erase_student_record(student_id)
+
+    @app.post("/api/students/<student_id>/delete")
+    def api_delete_student_post(student_id: str):
+        """POST alias to erase a student and all dependent records."""
+        return _erase_student_record(student_id)
+
     @app.get("/api/students/<student_id>/profile")
     def api_get_student_profile(student_id: str):
         """Return full student profile, trust history, streak armor, and attendance history."""
@@ -1149,8 +1330,8 @@ def create_app() -> Flask:
 
     @app.put("/api/students/<student_id>/profile")
     def api_update_student_profile(student_id: str):
-        """Update editable student profile fields (name, usn, contact_info, section, email)."""
-        data = request.get_json(silent=True) or {}
+        """Update editable student profile fields (name, usn, contact_info, section, email, password)."""
+        data = _json_dict()
         conn = get_db_connection()
         try:
             s_row = _resolve_student_row(conn, student_id)
@@ -1159,12 +1340,12 @@ def create_app() -> Flask:
 
             sid = s_row["student_id"]
             new_name = (
-                str(data.get("name") or data.get("full_name")).strip()
+                str(data.get("name") or data.get("full_name") or "").strip()
                 if ("name" in data or "full_name" in data)
                 else s_row["full_name"]
             )
             new_usn = (
-                str(data.get("usn")).strip().upper()
+                str(data.get("usn") or "").strip().upper()
                 if "usn" in data
                 else s_row["usn"]
             )
@@ -1182,6 +1363,12 @@ def create_app() -> Flask:
                 str(data.get("email") or "").strip() or None
                 if "email" in data
                 else s_row["email"]
+            )
+            raw_password = str(data.get("password") or "").strip()
+            new_password_hash = (
+                generate_password_hash(raw_password)
+                if raw_password
+                else (s_row["password_hash"] if "password_hash" in s_row.keys() else None)
             )
 
             if not new_name:
@@ -1201,10 +1388,10 @@ def create_app() -> Flask:
                 conn.execute(
                     """
                     UPDATE students
-                    SET full_name = ?, usn = ?, contact_info = ?, section = ?, email = ?
+                    SET full_name = ?, usn = ?, contact_info = ?, section = ?, email = ?, password_hash = ?
                     WHERE student_id = ?
                     """,
-                    (new_name, new_usn, new_contact, new_section, new_email, sid),
+                    (new_name, new_usn, new_contact, new_section, new_email, new_password_hash, sid),
                 )
                 conn.execute(
                     """
