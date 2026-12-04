@@ -22,12 +22,25 @@ CREATE TABLE IF NOT EXISTS teacher_accounts (
 -- 3. Unknown faces awaiting identification / promotion
 CREATE TABLE IF NOT EXISTS unknown_students (
     unknown_id TEXT PRIMARY KEY,
+    encrypted_embedding BLOB,
     first_seen TEXT NOT NULL DEFAULT (datetime('now')),
     last_seen TEXT NOT NULL DEFAULT (datetime('now')),
     detection_count INTEGER NOT NULL DEFAULT 1 CHECK (detection_count >= 1),
     status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'MERGED')),
     merged_to_student_id TEXT
 );
+
+-- 3b. Diverse angle/lighting embeddings for active unknown profiles (up to 5 per UNK-XXXX)
+CREATE TABLE IF NOT EXISTS unknown_face_embeddings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    unknown_id TEXT NOT NULL REFERENCES unknown_students(unknown_id) ON DELETE CASCADE,
+    encrypted_embedding BLOB NOT NULL,
+    quality_score REAL NOT NULL DEFAULT 0.0 CHECK (quality_score >= 0.0 AND quality_score <= 1.0),
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_unknown_face_embeddings_uid
+    ON unknown_face_embeddings (unknown_id);
 
 -- 4. Enrolled students
 CREATE TABLE IF NOT EXISTS students (
@@ -52,6 +65,7 @@ CREATE TABLE IF NOT EXISTS face_embeddings (
     sample_type TEXT NOT NULL CHECK (sample_type IN ('INITIAL', 'GOLDEN')),
     is_golden_sample INTEGER NOT NULL DEFAULT 0 CHECK (is_golden_sample IN (0, 1)),
     confidence_score REAL NOT NULL CHECK (confidence_score >= 0.0 AND confidence_score <= 1.0),
+    quality_score REAL NOT NULL DEFAULT 0.0 CHECK (quality_score >= 0.0 AND quality_score <= 1.0),
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

@@ -1,4 +1,4 @@
-"""In-memory face detection, quality assessment, alignment, and SFace embedding pipeline.
+"""In-memory face detection, CLAHE normalization, pose/quality check, and SFace pipeline.
 
 Strictly processes all webcam frames in RAM (`numpy.ndarray`)—never writes images to disk.
 """
@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import math
 from typing import Any, Optional
 
 import cv2
@@ -53,16 +54,53 @@ def decode_base64_frame(image_b64: str) -> np.ndarray:
     return frame
 
 
+def normalize_lighting_clahe(frame: np.ndarray) -> np.ndarray:
+    """Apply luminance-only CLAHE in LAB color space to normalize uneven lighting."""
+    if frame is None or frame.size == 0:
+        raise ValueError("Frame must be non-empty for CLAHE normalization")
+
+    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+    l_chan, a_chan, b_chan = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    l_norm = clahe.apply(l_chan)
+    merged = cv2.merge((l_norm, a_chan, b_chan))
+    return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
+
+
+def _assess_pose(landmarks: dict[str, list[float]]) -> tuple[float, float, bool]:
+    """Compute eye-line roll (degrees) and eye-to-nose yaw asymmetry from 5 landmarks."""
+    rx, ry = landmarks["right_eye"]
+    lx, ly = landmarks["left_eye"]
+    nx, _ny = landmarks["nose"]
+
+    dx = lx - rx
+    dy = ly - ry
+    roll_deg = abs(math.degrees(math.atan2(dy, max(abs(dx), 1e-6))))
+
+    eye_span = max(abs(dx), 1e-6)
+    d_right = abs(nx - rx)
+    d_left = abs(nx - lx)
+    yaw_asymmetry = abs(d_left - d_right) / eye_span
+
+    poor_pose = (
+        roll_deg > config.MAX_ROLL_DEGREES
+        or yaw_asymmetry > config.MAX_YAW_ASYMMETRY
+    )
+    return round(roll_deg, 2), round(yaw_asymmetry, 4), poor_pose
+
+
 def _assess_face_quality(
     frame: np.ndarray,
     bbox: tuple[int, int, int, int],
+    landmarks: dict[str, list[float]],
     det_confidence: float,
 ) -> dict[str, Any]:
-    """Evaluate face crop size, Laplacian sharpness, and brightness."""
+    """Evaluate face size, Laplacian sharpness, brightness, and 5-landmark pose."""
     img_h, img_w = frame.shape[:2]
     x, y, w, h = bbox
 
     too_small = w < config.MIN_FACE_SIZE_PX or h < config.MIN_FACE_SIZE_PX
+    roll_deg, yaw_asymmetry, poor_pose = _assess_pose(landmarks)
 
     x1 = max(0, x)
     y1 = max(0, y)
@@ -75,10 +113,13 @@ def _assess_face_quality(
             "too_small": True,
             "too_blurry": True,
             "poor_lighting": True,
+            "poor_pose": True,
             "blur_score": 0.0,
             "brightness": 0.0,
+            "roll_deg": roll_deg,
+            "yaw_asymmetry": yaw_asymmetry,
             "quality_score": 0.0,
-            "flags": ["too_small", "too_blurry", "poor_lighting"],
+            "flags": ["too_small", "too_blurry", "poor_lighting", "poor_pose"],
         }
 
     roi = frame[y1:y2, x1:x2]
@@ -99,15 +140,26 @@ def _assess_face_quality(
         flags.append("too_blurry")
     if poor_lighting:
         flags.append("poor_lighting")
+    if poor_pose:
+        flags.append("poor_pose")
 
-    # Normalized composite quality score in [0, 1] for golden-sample selection
-    size_score = min(1.0, min(w, h) / 160.0)
-    blur_norm = min(1.0, blur_score / max(config.MIN_BLUR_VARIANCE * 2.5, 1.0))
-    # Ideal brightness near mid-range (~130)
+    # Normalized composite quality score in [0, 1]
+    size_score = min(1.0, min(w, h) / 180.0)
+    blur_norm = min(1.0, blur_score / max(config.MIN_BLUR_VARIANCE * 2.2, 1.0))
     light_dist = abs(brightness - 130.0) / 130.0
     light_norm = max(0.0, 1.0 - light_dist)
+    pose_norm = max(
+        0.0,
+        1.0
+        - 0.5 * (roll_deg / max(config.MAX_ROLL_DEGREES * 1.5, 1.0))
+        - 0.5 * (yaw_asymmetry / max(config.MAX_YAW_ASYMMETRY * 1.5, 0.1)),
+    )
     quality_score = round(
-        0.35 * det_confidence + 0.25 * size_score + 0.25 * blur_norm + 0.15 * light_norm,
+        0.30 * det_confidence
+        + 0.20 * size_score
+        + 0.25 * blur_norm
+        + 0.10 * light_norm
+        + 0.15 * pose_norm,
         4,
     )
 
@@ -116,30 +168,54 @@ def _assess_face_quality(
         "too_small": too_small,
         "too_blurry": too_blurry,
         "poor_lighting": poor_lighting,
+        "poor_pose": poor_pose,
         "blur_score": round(blur_score, 2),
         "brightness": round(brightness, 2),
+        "roll_deg": roll_deg,
+        "yaw_asymmetry": yaw_asymmetry,
         "quality_score": quality_score,
         "flags": flags,
     }
 
 
 def detect_faces(frame: np.ndarray) -> list[dict[str, Any]]:
-    """Detect faces with YuNet and compute landmarks and quality flags in memory."""
+    """Detect faces with YuNet at native resolution (capped at 1280x720) in memory."""
     if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
         raise ValueError("Frame must be a non-empty numpy array")
 
-    img_h, img_w = frame.shape[:2]
+    orig_h, orig_w = frame.shape[:2]
+    scale = min(
+        1.0,
+        config.MAX_DETECTION_WIDTH / float(orig_w),
+        config.MAX_DETECTION_HEIGHT / float(orig_h),
+    )
+
+    if scale < 1.0:
+        det_w = max(1, int(round(orig_w * scale)))
+        det_h = max(1, int(round(orig_h * scale)))
+        det_frame = cv2.resize(frame, (det_w, det_h), interpolation=cv2.INTER_AREA)
+    else:
+        det_w, det_h = orig_w, orig_h
+        det_frame = frame
+
     detector = get_detector()
 
     with get_detector_lock():
-        detector.setInputSize((img_w, img_h))
-        _, raw_faces = detector.detect(frame)
+        detector.setInputSize((det_w, det_h))
+        detector.setScoreThreshold(float(config.DETECTION_SCORE_THRESHOLD))
+        detector.setNMSThreshold(float(config.DETECTION_NMS_THRESHOLD))
+        _, raw_faces = detector.detect(det_frame)
 
     if raw_faces is None or len(raw_faces) == 0:
         return []
 
+    inv_scale = 1.0 / scale
     results: list[dict[str, Any]] = []
-    for face_row in raw_faces:
+    for raw_row in raw_faces:
+        face_row = raw_row.astype(np.float32).copy()
+        if scale < 1.0:
+            face_row[0:14] *= inv_scale
+
         x, y, w, h = (int(round(v)) for v in face_row[0:4])
         det_conf = float(face_row[14])
 
@@ -151,18 +227,17 @@ def detect_faces(frame: np.ndarray) -> list[dict[str, Any]]:
             "mouth_left": [round(float(face_row[12]), 1), round(float(face_row[13]), 1)],
         }
 
-        quality = _assess_face_quality(frame, (x, y, w, h), det_conf)
+        quality = _assess_face_quality(frame, (x, y, w, h), landmarks, det_conf)
         results.append(
             {
                 "bbox": [x, y, w, h],
                 "landmarks": landmarks,
                 "confidence": round(det_conf, 4),
                 "quality": quality,
-                "face_row": face_row.astype(np.float32),
+                "face_row": face_row,
             }
         )
 
-    # Sort largest/most-confident faces first
     results.sort(
         key=lambda item: (item["bbox"][2] * item["bbox"][3], item["confidence"]),
         reverse=True,
@@ -181,17 +256,18 @@ def serialize_detection(detection: dict[str, Any]) -> dict[str, Any]:
 
 
 def extract_embedding(frame: np.ndarray, face_row: np.ndarray) -> np.ndarray:
-    """Align face crop using YuNet landmarks and extract L2-normalized 128-D SFace vector."""
+    """Apply luminance-only CLAHE, align face crop, and extract L2-normalized 128-D vector."""
     if frame is None or frame.size == 0:
         raise ValueError("Frame must be a non-empty numpy array")
     if face_row is None or len(face_row) < 15:
         raise ValueError("Invalid YuNet face detection row")
 
+    normalized_frame = normalize_lighting_clahe(frame)
     recognizer = get_recognizer()
     row_f32 = np.asarray(face_row, dtype=np.float32).reshape(1, -1)
 
     with get_recognizer_lock():
-        aligned_crop = recognizer.alignCrop(frame, row_f32[0])
+        aligned_crop = recognizer.alignCrop(normalized_frame, row_f32[0])
         feature = recognizer.feature(aligned_crop)
 
     vec = np.asarray(feature, dtype=np.float32).reshape(-1)
@@ -215,6 +291,18 @@ def compute_cosine_similarity(emb1: np.ndarray, emb2: np.ndarray) -> float:
 
     similarity = float(np.dot(v1, v2) / denom)
     return max(-1.0, min(1.0, similarity))
+
+
+def compute_l2_centroid(embeddings: list[np.ndarray]) -> Optional[np.ndarray]:
+    """Compute L2-normalized centroid vector for a list of embeddings."""
+    if not embeddings:
+        return None
+    stacked = np.stack([np.asarray(e, dtype=np.float32).reshape(-1) for e in embeddings], axis=0)
+    mean_vec = np.mean(stacked, axis=0).astype(np.float32)
+    norm = float(np.linalg.norm(mean_vec))
+    if norm <= 0.0:
+        return None
+    return (mean_vec / norm).astype(np.float32)
 
 
 def encrypt_embedding(

@@ -1,4 +1,4 @@
-"""Proxate Flask application entry point (Phases 1 & 2)."""
+"""Proxate Flask application entry point (Phases 1, 2 & 3)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
 
@@ -18,10 +19,17 @@ if _BACKEND_DIR not in sys.path:
     sys.path.insert(0, _BACKEND_DIR)
 
 import config  # noqa: E402
+from attendance_engine import (  # noqa: E402
+    create_class,
+    find_matching_unknown,
+    link_unknown_to_student,
+    process_attendance_scan,
+)
 from database import get_db_connection, get_initialized_tables, init_db  # noqa: E402
 from face_recognition import (  # noqa: E402
     InvalidBiometricToken,
     compute_cosine_similarity,
+    compute_l2_centroid,
     decode_base64_frame,
     decrypt_bytes,
     decrypt_embedding,
@@ -33,6 +41,7 @@ from face_recognition import (  # noqa: E402
     initialize_models,
     serialize_detection,
 )
+from trust_engine import ensure_trust_and_streak_rows, get_student_trust_summary  # noqa: E402
 
 FRONTEND_DIR = config.PROJECT_ROOT / "frontend"
 
@@ -121,7 +130,7 @@ def create_app() -> Flask:
             models_status["yunet"]["loaded"] and models_status["sface"]["loaded"]
         )
 
-        overall_ok = db_ready and encryption_ready and models_ready and len(tables) == 13
+        overall_ok = db_ready and encryption_ready and models_ready and len(tables) >= 14
         status_code = 200 if overall_ok else 503
 
         payload = {
@@ -143,10 +152,13 @@ def create_app() -> Flask:
             },
             "models": models_status,
             "thresholds": {
-                "similarity_high_confidence": config.SIMILARITY_HIGH_CONFIDENCE,
-                "similarity_match_threshold": config.SIMILARITY_MATCH_THRESHOLD,
+                "similarity_high_confidence": config.HIGH_CONFIDENCE_THRESHOLD,
+                "similarity_match_threshold": config.MATCH_THRESHOLD,
+                "unknown_match_threshold": config.UNKNOWN_MATCH_THRESHOLD,
                 "similarity_uncertain_min": config.SIMILARITY_UNCERTAIN_MIN,
+                "liveness_threshold": config.LIVENESS_THRESHOLD,
                 "max_golden_samples": config.MAX_GOLDEN_SAMPLES,
+                "max_unknown_embeddings": config.MAX_UNKNOWN_EMBEDDINGS,
                 "late_threshold_minutes": config.LATE_THRESHOLD_MINUTES,
                 "initial_trust_score": config.INITIAL_TRUST_SCORE,
                 "trust_alert_threshold": config.TRUST_ALERT_THRESHOLD,
@@ -157,12 +169,12 @@ def create_app() -> Flask:
 
     @app.get("/camera-test")
     def camera_test_page():
-        """Serve the standalone webcam test page for live Phase 2 verification."""
+        """Serve the standalone webcam test page for live verification."""
         return send_from_directory(str(FRONTEND_DIR), "camera_test.html")
 
     @app.get("/api/students")
     def list_students():
-        """List enrolled students with embedding counts and current trust/streak state."""
+        """List enrolled students with embedding counts, trust score, streak, and shields."""
         conn = get_db_connection()
         try:
             rows = conn.execute(
@@ -173,9 +185,17 @@ def create_app() -> Flask:
                     s.full_name,
                     s.email,
                     s.section,
+                    s.original_unknown_id,
                     s.created_at,
                     COALESCE(ts.score, 100) AS trust_score,
+                    COALESCE(ts.alert_triggered, 0) AS alert_triggered,
                     COALESCE(st.current_streak, 0) AS current_streak,
+                    COALESCE(st.longest_streak, 0) AS longest_streak,
+                    (
+                        SELECT COUNT(*)
+                        FROM consistency_shields cs
+                        WHERE cs.student_id = s.student_id AND cs.status = 'AVAILABLE'
+                    ) AS available_shields,
                     COUNT(fe.id) AS embedding_count
                 FROM students s
                 LEFT JOIN trust_scores ts ON ts.student_id = s.student_id
@@ -227,12 +247,13 @@ def create_app() -> Flask:
 
     @app.post("/api/students/enroll")
     def enroll_student():
-        """Enroll a student from 1-5 webcam frames with encrypted embeddings."""
+        """Enroll a student from 1-5 webcam frames, with optional/auto Time-Machine linking."""
         data = request.get_json(silent=True) or {}
         usn = str(data.get("usn", "")).strip().upper()
         name = str(data.get("name") or data.get("full_name") or "").strip()
         email = str(data.get("email") or "").strip() or None
         section = str(data.get("section") or "").strip() or None
+        explicit_unknown_id = str(data.get("unknown_id") or "").strip().upper() or None
         images = data.get("images")
 
         if not usn:
@@ -246,6 +267,7 @@ def create_app() -> Flask:
             )
 
         extracted: list[dict[str, Any]] = []
+        raw_embeddings: list[np.ndarray] = []
         quality_warnings: list[dict[str, Any]] = []
 
         for idx, image_b64 in enumerate(images):
@@ -285,6 +307,7 @@ def create_app() -> Flask:
                 )
 
             embedding = extract_embedding(frame, det["face_row"])
+            raw_embeddings.append(embedding)
             encrypted_blob = encrypt_embedding(embedding)
             extracted.append(
                 {
@@ -315,6 +338,7 @@ def create_app() -> Flask:
 
             student_id = _next_student_id(conn)
             consent_given = 1 if data.get("consent_given", True) else 0
+            time_machine_result: dict[str, Any] | None = None
 
             with conn:
                 conn.execute(
@@ -336,9 +360,10 @@ def create_app() -> Flask:
                             encrypted_embedding,
                             sample_type,
                             is_golden_sample,
-                            confidence_score
+                            confidence_score,
+                            quality_score
                         )
-                        VALUES (?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             "STUDENT",
@@ -347,23 +372,12 @@ def create_app() -> Flask:
                             sample_type,
                             is_golden,
                             item["confidence"],
+                            item["quality_score"],
                         ),
                     )
 
-                conn.execute(
-                    """
-                    INSERT INTO trust_scores (student_id, score, alert_triggered)
-                    VALUES (?, ?, ?)
-                    """,
-                    (student_id, config.INITIAL_TRUST_SCORE, 0),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO attendance_streaks (student_id, current_streak, longest_streak)
-                    VALUES (?, ?, ?)
-                    """,
-                    (student_id, 0, 0),
-                )
+                ensure_trust_and_streak_rows(conn, student_id)
+
                 conn.execute(
                     """
                     INSERT INTO audit_logs (actor_type, actor_id, action, target_type, target_id, details)
@@ -379,6 +393,32 @@ def create_app() -> Flask:
                     ),
                 )
 
+                # Time-Machine Retroactive Linking (explicit unknown_id or biometric match >= 0.50)
+                target_unknown_id = explicit_unknown_id
+                matched_similarity: float | None = None
+                if target_unknown_id is None:
+                    matched_pair = find_matching_unknown(conn, raw_embeddings)
+                    if matched_pair is not None:
+                        target_unknown_id, matched_similarity = matched_pair
+
+                if target_unknown_id is not None:
+                    try:
+                        time_machine_result = link_unknown_to_student(
+                            conn,
+                            unknown_id=target_unknown_id,
+                            student_id=student_id,
+                            actor_id="api_enroll",
+                        )
+                        if matched_similarity is not None:
+                            time_machine_result["matched_similarity"] = round(
+                                matched_similarity, 4
+                            )
+                    except ValueError as exc:
+                        if explicit_unknown_id is not None:
+                            return jsonify({"error": str(exc)}), 404
+
+                trust_summary = get_student_trust_summary(conn, student_id)
+
             return (
                 jsonify(
                     {
@@ -389,12 +429,12 @@ def create_app() -> Flask:
                             "name": name,
                             "email": email,
                             "section": section,
-                            "trust_score": config.INITIAL_TRUST_SCORE,
-                            "current_streak": 0,
+                            **trust_summary,
                         },
                         "embeddings_stored": len(extracted),
                         "golden_sample_frame_index": golden_idx,
                         "quality_warnings": quality_warnings,
+                        "time_machine_linked": time_machine_result,
                     }
                 ),
                 201,
@@ -419,7 +459,6 @@ def create_app() -> Flask:
 
         img_h, img_w = frame.shape[:2]
 
-        # Load and decrypt enrolled student embeddings into memory for comparison
         conn = get_db_connection()
         try:
             rows = conn.execute(
@@ -438,49 +477,44 @@ def create_app() -> Flask:
         finally:
             conn.close()
 
-        gallery: list[dict[str, Any]] = []
+        grouped: dict[str, dict[str, Any]] = {}
         for row in rows:
             try:
                 emb = decrypt_embedding(bytes(row["encrypted_embedding"]))
-                gallery.append(
-                    {
-                        "student_id": row["student_id"],
+                sid = row["student_id"]
+                if sid not in grouped:
+                    grouped[sid] = {
+                        "student_id": sid,
                         "usn": row["usn"],
                         "name": row["full_name"],
                         "section": row["section"],
-                        "embedding": emb,
+                        "samples": [],
                     }
-                )
+                grouped[sid]["samples"].append(emb)
             except (ValueError, InvalidBiometricToken):
                 continue
+
+        gallery = list(grouped.values())
+        for entry in gallery:
+            entry["centroid"] = compute_l2_centroid(entry["samples"])
 
         matches: list[dict[str, Any]] = []
         for det in detections:
             probe_emb = extract_embedding(frame, det["face_row"])
 
-            # Best similarity per student_id across all their stored embeddings
-            best_by_student: dict[str, dict[str, Any]] = {}
+            top_match = None
+            top_sim = 0.0
             for entry in gallery:
-                sim = compute_cosine_similarity(probe_emb, entry["embedding"])
-                sid = entry["student_id"]
-                if sid not in best_by_student or sim > best_by_student[sid]["similarity"]:
-                    best_by_student[sid] = {
-                        "student_id": sid,
-                        "usn": entry["usn"],
-                        "name": entry["name"],
-                        "section": entry["section"],
-                        "similarity": sim,
-                    }
-
-            if best_by_student:
-                top_match = max(
-                    best_by_student.values(),
-                    key=lambda item: item["similarity"],
+                max_s = max(compute_cosine_similarity(probe_emb, s) for s in entry["samples"])
+                c_sim = (
+                    compute_cosine_similarity(probe_emb, entry["centroid"])
+                    if entry["centroid"] is not None
+                    else max_s
                 )
-                top_sim = float(top_match["similarity"])
-            else:
-                top_match = None
-                top_sim = 0.0
+                sim = max(max_s, c_sim)
+                if top_match is None or sim > top_sim:
+                    top_match = entry
+                    top_sim = float(sim)
 
             match_status, is_matched, needs_review = _classify_similarity(top_sim)
 
@@ -519,7 +553,7 @@ def create_app() -> Flask:
             jsonify(
                 {
                     "face_count": len(matches),
-                    "enrolled_embedding_count": len(gallery),
+                    "enrolled_embedding_count": sum(len(e["samples"]) for e in gallery),
                     "matches": matches,
                     "frame_size": {"width": img_w, "height": img_h},
                     "latency_ms": latency_ms,
@@ -527,6 +561,305 @@ def create_app() -> Flask:
             ),
             200,
         )
+
+    # ------------------------------------------------------------------
+    # Phase 3 Endpoints: Classes, Unified Scan, Live Attendance, Auto-ID, Time-Machine
+    # ------------------------------------------------------------------
+
+    @app.post("/api/classes")
+    def api_create_class():
+        """Create a scheduled or active class session."""
+        data = request.get_json(silent=True) or {}
+        subject_name = str(data.get("subject_name") or data.get("subject") or "").strip()
+        if not subject_name:
+            return jsonify({"error": "Missing required field: 'subject_name'"}), 400
+
+        conn = get_db_connection()
+        try:
+            with conn:
+                created = create_class(
+                    conn,
+                    subject_name=subject_name,
+                    class_date=data.get("class_date"),
+                    start_time=data.get("start_time"),
+                    end_time=data.get("end_time"),
+                    late_threshold_mins=data.get("late_threshold_mins"),
+                    status=str(data.get("status") or "ACTIVE"),
+                )
+            return jsonify({"class": created}), 201
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        finally:
+            conn.close()
+
+    @app.get("/api/classes")
+    def api_list_classes():
+        """List classes ordered by newest first with attendance totals."""
+        conn = get_db_connection()
+        try:
+            rows = conn.execute(
+                """
+                SELECT
+                    c.*,
+                    COUNT(a.id) AS attendance_count
+                FROM classes c
+                LEFT JOIN attendance a ON a.class_id = c.id
+                GROUP BY c.id
+                ORDER BY c.class_date DESC, c.id DESC
+                """
+            ).fetchall()
+            return jsonify({"classes": [dict(row) for row in rows]}), 200
+        finally:
+            conn.close()
+
+    @app.post("/api/attendance/scan")
+    def api_attendance_scan():
+        """Unified live scan: recognition + Auto-ID + attendance + golden sample + trust/shields."""
+        data = request.get_json(silent=True) or {}
+        image_b64 = data.get("image")
+        if not image_b64:
+            return jsonify({"error": "Missing required field: 'image'"}), 400
+
+        raw_class_id = data.get("class_id")
+        class_id: int | None = None
+        if raw_class_id is not None and str(raw_class_id).strip() != "":
+            try:
+                class_id = int(raw_class_id)
+            except (TypeError, ValueError):
+                return jsonify({"error": "'class_id' must be an integer"}), 400
+
+        conn = get_db_connection()
+        try:
+            result = process_attendance_scan(conn, image_b64=image_b64, class_id=class_id)
+            return jsonify(result), 200
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        finally:
+            conn.close()
+
+    @app.get("/api/attendance/live")
+    def api_attendance_live():
+        """Return today's (or specified class_id's) live attendance log for students & UNK-XXXX."""
+        raw_class_id = request.args.get("class_id")
+        today_str = datetime.now().strftime("%Y-%m-%d")
+
+        conn = get_db_connection()
+        try:
+            params: list[Any] = []
+            where_clause = "WHERE c.class_date = ?"
+            params.append(today_str)
+
+            if raw_class_id:
+                try:
+                    cid = int(raw_class_id)
+                except ValueError:
+                    return jsonify({"error": "'class_id' query param must be an integer"}), 400
+                where_clause = "WHERE a.class_id = ?"
+                params = [cid]
+
+            rows = conn.execute(
+                f"""
+                SELECT
+                    a.id AS attendance_id,
+                    a.class_id,
+                    c.subject_name,
+                    c.class_date,
+                    c.start_time,
+                    a.identity_type,
+                    a.identity_id,
+                    a.status,
+                    a.first_detected_at,
+                    a.last_detected_at,
+                    a.confidence,
+                    a.needs_teacher_review,
+                    a.shield_used,
+                    a.notes,
+                    CASE
+                        WHEN a.identity_type = 'STUDENT' THEN s.usn
+                        ELSE a.identity_id
+                    END AS display_usn,
+                    CASE
+                        WHEN a.identity_type = 'STUDENT' THEN s.full_name
+                        ELSE 'Unregistered (' || a.identity_id || ')'
+                    END AS display_name,
+                    s.section,
+                    ts.score AS trust_score,
+                    st.current_streak AS current_streak,
+                    (
+                        SELECT COUNT(*)
+                        FROM consistency_shields cs
+                        WHERE cs.student_id = a.identity_id
+                          AND a.identity_type = 'STUDENT'
+                          AND cs.status = 'AVAILABLE'
+                    ) AS available_shields,
+                    u.detection_count AS unknown_detection_count
+                FROM attendance a
+                JOIN classes c ON c.id = a.class_id
+                LEFT JOIN students s
+                    ON a.identity_type = 'STUDENT' AND s.student_id = a.identity_id
+                LEFT JOIN trust_scores ts
+                    ON a.identity_type = 'STUDENT' AND ts.student_id = a.identity_id
+                LEFT JOIN attendance_streaks st
+                    ON a.identity_type = 'STUDENT' AND st.student_id = a.identity_id
+                LEFT JOIN unknown_students u
+                    ON a.identity_type = 'UNKNOWN' AND u.unknown_id = a.identity_id
+                {where_clause}
+                ORDER BY a.last_detected_at DESC, a.id DESC
+                """,
+                params,
+            ).fetchall()
+
+            return (
+                jsonify(
+                    {
+                        "date": today_str,
+                        "count": len(rows),
+                        "records": [dict(row) for row in rows],
+                    }
+                ),
+                200,
+            )
+        finally:
+            conn.close()
+
+    @app.get("/api/unknown-students")
+    def api_list_unknown_students():
+        """List auto-assigned UNK-XXXX profiles (active by default)."""
+        status_filter = str(request.args.get("status") or "ACTIVE").strip().upper()
+        conn = get_db_connection()
+        try:
+            where = ""
+            params: list[Any] = []
+            if status_filter != "ALL":
+                if status_filter not in ("ACTIVE", "MERGED"):
+                    return jsonify({"error": "Invalid status filter"}), 400
+                where = "WHERE u.status = ?"
+                params.append(status_filter)
+
+            rows = conn.execute(
+                f"""
+                SELECT
+                    u.unknown_id,
+                    u.first_seen,
+                    u.last_seen,
+                    u.detection_count,
+                    u.status,
+                    u.merged_to_student_id,
+                    COUNT(DISTINCT a.id) AS attendance_count,
+                    (
+                        SELECT COUNT(*)
+                        FROM unknown_face_embeddings ufe
+                        WHERE ufe.unknown_id = u.unknown_id
+                    ) AS embedding_count
+                FROM unknown_students u
+                LEFT JOIN attendance a
+                    ON a.identity_type = 'UNKNOWN' AND a.identity_id = u.unknown_id
+                {where}
+                GROUP BY u.unknown_id
+                ORDER BY u.last_seen DESC, u.unknown_id DESC
+                """,
+                params,
+            ).fetchall()
+            return jsonify({"unknown_students": [dict(row) for row in rows]}), 200
+        finally:
+            conn.close()
+
+    @app.post("/api/students/link-unknown")
+    def api_link_unknown():
+        """Manual or biometric Time-Machine merge from UNK-XXXX to an enrolled student."""
+        data = request.get_json(silent=True) or {}
+        unknown_id = str(data.get("unknown_id") or "").strip().upper() or None
+        student_id = str(data.get("student_id") or "").strip().upper() or None
+        usn = str(data.get("usn") or "").strip().upper() or None
+        image_b64 = data.get("image")
+
+        conn = get_db_connection()
+        try:
+            if not student_id and usn:
+                s_row = conn.execute(
+                    "SELECT student_id FROM students WHERE usn = ?",
+                    (usn,),
+                ).fetchone()
+                if s_row is None:
+                    return jsonify({"error": f"Student with USN '{usn}' not found"}), 404
+                student_id = s_row["student_id"]
+
+            if not student_id:
+                return (
+                    jsonify({"error": "Provide 'student_id' or 'usn' to link to"}),
+                    400,
+                )
+
+            matched_similarity: float | None = None
+            if not unknown_id:
+                if not image_b64:
+                    return (
+                        jsonify(
+                            {"error": "Provide 'unknown_id' or a webcam 'image' for biometric matching"}
+                        ),
+                        400,
+                    )
+                try:
+                    frame = decode_base64_frame(image_b64)
+                    detections = detect_faces(frame)
+                except ValueError as exc:
+                    return jsonify({"error": str(exc)}), 400
+
+                if len(detections) != 1:
+                    return (
+                        jsonify(
+                            {
+                                "error": (
+                                    f"Expected 1 face in biometric Time-Machine image, got {len(detections)}"
+                                )
+                            }
+                        ),
+                        400,
+                    )
+                probe_emb = extract_embedding(frame, detections[0]["face_row"])
+                matched_pair = find_matching_unknown(conn, [probe_emb])
+                if matched_pair is None:
+                    return (
+                        jsonify(
+                            {"error": "No active UNK-XXXX profile matched this face (>= 0.50)"}
+                        ),
+                        404,
+                    )
+                unknown_id, matched_similarity = matched_pair
+
+            with conn:
+                result = link_unknown_to_student(
+                    conn,
+                    unknown_id=unknown_id,
+                    student_id=student_id,
+                    actor_id="api_link_unknown",
+                )
+            if matched_similarity is not None:
+                result["matched_similarity"] = round(matched_similarity, 4)
+
+            return jsonify({"message": "Time-Machine link completed", **result}), 200
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        finally:
+            conn.close()
+
+    @app.get("/api/notifications")
+    def api_list_notifications():
+        """List recent trust score alerts and consistency shield notifications."""
+        conn = get_db_connection()
+        try:
+            rows = conn.execute(
+                """
+                SELECT n.*, s.usn, s.full_name
+                FROM notifications n
+                LEFT JOIN students s ON s.student_id = n.student_id
+                ORDER BY n.id DESC
+                LIMIT 50
+                """
+            ).fetchall()
+            return jsonify({"notifications": [dict(row) for row in rows]}), 200
+        finally:
+            conn.close()
 
     return app
 

@@ -114,7 +114,7 @@ def get_detector() -> cv2.FaceDetectorYN:
                 config="",
                 input_size=(320, 320),
                 score_threshold=float(config.DETECTION_SCORE_THRESHOLD),
-                nms_threshold=0.3,
+                nms_threshold=float(config.DETECTION_NMS_THRESHOLD),
                 top_k=5000,
             )
     return _detector_instance
