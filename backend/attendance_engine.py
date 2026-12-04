@@ -41,10 +41,24 @@ _track_lock = threading.Lock()
 _spatial_tracks: list[dict[str, Any]] = []
 
 
+UNRECOGNIZED_PROMPT = "Face not recognized yet — look at the camera until recognized"
+
+
 def reset_tracking_state() -> None:
     """Clear in-memory spatial tracking buffers (useful between isolated tests)."""
     with _track_lock:
         _spatial_tracks.clear()
+
+
+def clear_student_tracks(student_id: str) -> None:
+    """Clear any spatial track locks referencing a deleted student."""
+    with _track_lock:
+        for track in _spatial_tracks:
+            if track.get("identity_type") == "STUDENT" and track.get("identity_id") == student_id:
+                track["identity_type"] = None
+                track["identity_id"] = None
+                track["identity_meta"] = None
+                track["identity_locked_at"] = 0.0
 
 
 def _bbox_iou(box_a: list[int], box_b: list[int]) -> float:
@@ -67,6 +81,7 @@ def _acquire_or_create_track(
     bbox: list[int],
     motion_sample: dict[str, float],
     now_mono: float,
+    exclude_track_ids: Optional[set[int]] = None,
 ) -> dict[str, Any]:
     """Match a face bbox (`IoU >= 0.35`) to a short-term spatial track or create one."""
     stale_cutoff = max(config.NEW_ID_CONFIRMATION_WINDOW_SECS, config.SPATIAL_TRACK_LOCK_SECS) + 3.0
@@ -78,6 +93,8 @@ def _acquire_or_create_track(
         best_track: Optional[dict[str, Any]] = None
         best_iou = 0.0
         for track in _spatial_tracks:
+            if exclude_track_ids and id(track) in exclude_track_ids:
+                continue
             iou = _bbox_iou(bbox, track["bbox"])
             if iou >= config.SPATIAL_TRACK_IOU_THRESHOLD and iou > best_iou:
                 best_iou = iou
@@ -737,6 +754,7 @@ def _handle_existing_unknown_match(
         "action": attendance_action,
         "attendance_action": attendance_action,
         "warning": None,
+        "prompt": UNRECOGNIZED_PROMPT,
         "shield_used": False,
         "golden_sample_updated": False,
         "unknown_angle_added": angle_added,
@@ -781,10 +799,18 @@ def process_attendance_scan(
         student_gallery, unknown_gallery = _load_galleries(conn)
 
         results: list[dict[str, Any]] = []
+        used_track_ids: set[int] = set()
+        matched_student_ids_in_frame: set[str] = set()
         for det in detections:
             quality = det["quality"]
             motion_sample = extract_motion_sample(frame, det["bbox"], det["landmarks"])
-            track = _acquire_or_create_track(det["bbox"], motion_sample, now_mono)
+            track = _acquire_or_create_track(
+                det["bbox"],
+                motion_sample,
+                now_mono,
+                exclude_track_ids=used_track_ids,
+            )
+            used_track_ids.add(id(track))
 
             # 1. Passive Multi-Signal Anti-Spoofing check (requires >= LIVENESS_MIN_FRAMES)
             liveness = evaluate_liveness(
@@ -943,6 +969,7 @@ def process_attendance_scan(
 
             # 2. Registered Student Match (>= 0.52)
             if best_student is not None and student_sim >= config.MATCH_THRESHOLD:
+                matched_student_ids_in_frame.add(best_student["student_id"])
                 with _track_lock:
                     track["identity_type"] = "STUDENT"
                     track["identity_id"] = best_student["student_id"]
@@ -999,7 +1026,15 @@ def process_attendance_scan(
                 locked_meta = track["identity_meta"]
                 lock_age = now_mono - float(track["identity_locked_at"])
 
-            if locked_type == "STUDENT" and locked_id and locked_meta and lock_age <= config.SPATIAL_TRACK_LOCK_SECS:
+            if (
+                locked_type == "STUDENT"
+                and locked_id
+                and locked_meta
+                and lock_age <= config.SPATIAL_TRACK_LOCK_SECS
+                and locked_id not in matched_student_ids_in_frame
+                and student_sim >= config.SIMILARITY_UNCERTAIN_MIN
+            ):
+                matched_student_ids_in_frame.add(locked_id)
                 results.append(
                     _handle_student_match(
                         conn=conn,
@@ -1014,6 +1049,20 @@ def process_attendance_scan(
                     )
                 )
                 continue
+
+            if (
+                locked_type == "STUDENT"
+                and (
+                    student_sim < config.SIMILARITY_UNCERTAIN_MIN
+                    or locked_id in matched_student_ids_in_frame
+                )
+            ):
+                # Never carry over a registered student lock to a different/unrecognized face
+                with _track_lock:
+                    track["identity_type"] = None
+                    track["identity_id"] = None
+                    track["identity_meta"] = None
+                    track["identity_locked_at"] = 0.0
 
             if locked_type == "UNKNOWN" and locked_id and lock_age <= config.SPATIAL_TRACK_LOCK_SECS:
                 results.append(
@@ -1101,6 +1150,7 @@ def process_attendance_scan(
                         "action": "VERIFYING_SILENT",
                         "attendance_action": "VERIFYING_SILENT",
                         "warning": None,
+                        "prompt": UNRECOGNIZED_PROMPT,
                         "pending_frames": pending_count,
                         "required_frames": config.CLEAR_FRAMES_REQUIRED_FOR_NEW_ID,
                         "shield_used": False,
@@ -1126,6 +1176,7 @@ def process_attendance_scan(
                 avg_emb = probe_emb
             best_stu_c, stu_sim_c = _match_identity(avg_emb, student_gallery)
             if best_stu_c is not None and stu_sim_c >= config.MATCH_THRESHOLD:
+                matched_student_ids_in_frame.add(best_stu_c["student_id"])
                 with _track_lock:
                     track["identity_type"] = "STUDENT"
                     track["identity_id"] = best_stu_c["student_id"]
@@ -1264,6 +1315,7 @@ def process_attendance_scan(
                     "action": "MARKED_NEW_UNKNOWN",
                     "attendance_action": "MARKED_NEW_UNKNOWN",
                     "warning": None,
+                    "prompt": UNRECOGNIZED_PROMPT,
                     "shield_used": False,
                     "golden_sample_updated": False,
                     "is_live": True,
@@ -1313,6 +1365,12 @@ def process_attendance_scan(
     response_payload["trust_frozen"] = frozen_det is not None
     response_payload["announce_warning"] = (
         frozen_det.get("announce_warning") if frozen_det is not None else None
+    )
+    has_unrecognized = any(
+        d.get("identity_type") in ("UNKNOWN", "VERIFYING_SILENT") for d in results
+    )
+    response_payload["unrecognized_prompt"] = (
+        UNRECOGNIZED_PROMPT if has_unrecognized else None
     )
 
     return response_payload

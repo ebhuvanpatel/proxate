@@ -28,7 +28,7 @@
     <div class="page-header">
       <div>
         <h1>Live Classroom Scanner</h1>
-        <p class="sub">Zero manual mode switching: recognizes enrolled students, silently tracks walk-ins as <code>UNK-XXXX • TRACKED</code>, blocks spoofs, and freezes attendance if Trust Score drops below 60.</p>
+        <p class="sub">Zero manual mode switching: recognizes registered students, tracks unregistered faces independently as <code>UNK-XXXX • TRACKED</code> with a clear camera prompt until recognized, and blocks spoofs.</p>
       </div>
       <span class="badge b-privacy">In-Memory RAM Processing • Zero Raw Photos Stored</span>
     </div>
@@ -73,11 +73,12 @@
       </div>
 
       <div class="stack">
+        <!-- Section 1: Registered Students Check-Ins -->
         <div class="card">
           <div class="card-header">
-            <h3>Live Today's Attendance</h3>
+            <h3>Registered Students Check-Ins</h3>
             <div style="display:flex; gap:8px; align-items:center;">
-              <span id="liveCountBadge" class="badge b-shield">0 Records</span>
+              <span id="liveCountBadge" class="badge b-present">0 Registered</span>
               <button id="btnRefreshLive" class="secondary sm">Refresh</button>
             </div>
           </div>
@@ -85,7 +86,7 @@
             <table>
               <thead>
                 <tr>
-                  <th>ID / USN</th>
+                  <th>USN</th>
                   <th>Name</th>
                   <th>Status</th>
                   <th>Trust</th>
@@ -94,29 +95,34 @@
                 </tr>
               </thead>
               <tbody id="liveBody">
-                <tr><td colspan="6" class="muted">Loading attendance...</td></tr>
+                <tr><td colspan="6" class="muted">No registered check-ins yet</td></tr>
               </tbody>
             </table>
           </div>
         </div>
 
+        <!-- Section 2: Unregistered Students (UNK-XXXX) -->
         <div class="card">
           <div class="card-header">
-            <h3>Tracked Walk-Ins (Pending Self-Claim / Link)</h3>
-            <a href="/teacher" class="nav-link" style="padding:4px 10px;">Manage in Teacher Dashboard →</a>
+            <h3>Unregistered Students (<code>UNK-XXXX</code>)</h3>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <span id="unkCountBadge" class="badge b-unk">0 Unregistered</span>
+              <a href="/teacher" class="nav-link" style="padding:4px 10px;">Teacher View →</a>
+            </div>
           </div>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
                   <th>Temp ID</th>
-                  <th>Status</th>
+                  <th>Today Status</th>
                   <th>Sightings</th>
                   <th>Last Seen</th>
+                  <th>Action</th>
                 </tr>
               </thead>
               <tbody id="unknownsBody">
-                <tr><td colspan="4" class="muted">No active walk-ins.</td></tr>
+                <tr><td colspan="5" class="muted">No unregistered walk-ins tracked</td></tr>
               </tbody>
             </table>
           </div>
@@ -124,6 +130,41 @@
       </div>
     </div>
   </main>
+
+  <!-- Quick Time-Machine Link Modal -->
+  <div id="linkModal" class="modal-backdrop">
+    <div class="modal-card">
+      <div class="card-header">
+        <h3>Time-Machine Link: <span id="modalUnknownBadge" class="badge b-unk">UNK-XXXX</span></h3>
+        <button id="btnCloseModal" class="secondary sm" type="button">Close</button>
+      </div>
+      <p class="muted" style="font-size:0.82rem; margin-top:0;">
+        Link this walk-in profile to a student to transfer all past attendance and encrypted face embeddings immediately.
+      </p>
+      <form id="linkForm">
+        <input type="hidden" id="modalUnknownId" />
+        <div style="margin-bottom:10px;">
+          <label for="modalName">Full Name *</label>
+          <input id="modalName" placeholder="e.g. Aarav Sharma" required />
+        </div>
+        <div class="form-grid">
+          <div>
+            <label for="modalUsn">USN *</label>
+            <input id="modalUsn" placeholder="e.g. 1MS23CS001" required />
+          </div>
+          <div>
+            <label for="modalSection">Section</label>
+            <input id="modalSection" placeholder="e.g. A" />
+          </div>
+        </div>
+        <div id="modalStatus" class="muted" style="font-size:0.82rem; margin-bottom:10px;"></div>
+        <div class="controls" style="justify-content:flex-end;">
+          <button type="button" id="btnCancelModal" class="secondary">Cancel</button>
+          <button type="submit" class="teal">Link Profile</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <canvas id="captureCanvas" style="display:none;"></canvas>
 
@@ -151,11 +192,24 @@
     const liveBody = document.getElementById("liveBody");
     const liveCountBadge = document.getElementById("liveCountBadge");
     const unknownsBody = document.getElementById("unknownsBody");
+    const unkCountBadge = document.getElementById("unkCountBadge");
+
+    const linkModal = document.getElementById("linkModal");
+    const modalUnknownBadge = document.getElementById("modalUnknownBadge");
+    const modalUnknownId = document.getElementById("modalUnknownId");
+    const modalName = document.getElementById("modalName");
+    const modalUsn = document.getElementById("modalUsn");
+    const modalSection = document.getElementById("modalSection");
+    const modalStatus = document.getElementById("modalStatus");
+    const linkForm = document.getElementById("linkForm");
+    const btnCloseModal = document.getElementById("btnCloseModal");
+    const btnCancelModal = document.getElementById("btnCancelModal");
 
     let stream = null;
     let scanning = false;
     let voiceEnabled = true;
     const lastSpokenAt = new Map();
+    const UNRECOGNIZED_PROMPT = "Face not recognized yet — look at the camera until recognized";
 
     function log(msg) {
       const ts = new Date().toLocaleTimeString();
@@ -170,15 +224,26 @@
         .replace(/"/g, "&quot;");
     }
 
+    async function safeJsonFetch(url, options = {}) {
+      const resp = await fetch(url, options);
+      let data = {};
+      try {
+        data = await resp.json();
+      } catch (_err) {
+        data = {};
+      }
+      return { resp, data };
+    }
+
     function speakWarning(text) {
-      if (!voiceEnabled || !text || !("speechSynthesis" in window)) return;
+      if (!voiceEnabled || !text || typeof window === "undefined" || !("speechSynthesis" in window)) return;
       const now = Date.now();
       const prev = lastSpokenAt.get(text) || 0;
       if (now - prev < 8000) return;
       lastSpokenAt.set(text, now);
       try {
         window.speechSynthesis.cancel();
-        const utter = new SpeechSynthesisUtterance(text);
+        const utter = new SpeechSynthesisUtterance(String(text));
         utter.rate = 1.0;
         utter.pitch = 1.0;
         window.speechSynthesis.speak(utter);
@@ -188,19 +253,27 @@
     }
 
     function grabFrameDataUrl() {
-      if (!video.videoWidth || !video.videoHeight) return null;
-      captureCanvas.width = video.videoWidth;
-      captureCanvas.height = video.videoHeight;
-      captureCtx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight);
-      return captureCanvas.toDataURL("image/jpeg", 0.9);
+      try {
+        if (!video.videoWidth || !video.videoHeight) return null;
+        captureCanvas.width = video.videoWidth;
+        captureCanvas.height = video.videoHeight;
+        captureCtx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight);
+        return captureCanvas.toDataURL("image/jpeg", 0.9);
+      } catch (_err) {
+        return null;
+      }
     }
 
     function clearOverlay() {
-      if (video.videoWidth && video.videoHeight) {
-        overlay.width = video.videoWidth;
-        overlay.height = video.videoHeight;
+      try {
+        if (video.videoWidth && video.videoHeight) {
+          overlay.width = video.videoWidth;
+          overlay.height = video.videoHeight;
+        }
+        overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
+      } catch (_err) {
+        // Ignore canvas resize errors
       }
-      overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
     }
 
     function renderAlertBanner(alerts) {
@@ -217,6 +290,9 @@
         if (a.kind === "frozen") {
           return `<div class="alert-item alert-frozen"><span>${escapeHtml(a.message)}</span><span class="badge b-frozen">TRUST FROZEN (&lt; 60)</span></div>`;
         }
+        if (a.kind === "unrecognized") {
+          return `<div class="alert-item alert-unrecognized"><span>${escapeHtml(a.message)}</span><span class="badge b-unk">${escapeHtml(a.badge || "AWAITING RECOGNITION")}</span></div>`;
+        }
         return `<div class="alert-item alert-unclear"><span>FACE UNCLEAR — LOOK AT CAMERA</span><span class="badge b-unclear">QUALITY CHECK</span></div>`;
       }).join("");
     }
@@ -225,9 +301,11 @@
       clearOverlay();
       const bannerAlerts = [];
       let hasUnclear = false;
+      const unknownIdsInFrame = [];
+      let hasVerifyingSilent = false;
 
       for (const item of detections) {
-        const [x, y, w, h] = item.bbox;
+        const [x, y, w, h] = item.bbox || [0, 0, 0, 0];
         let color = "#22c55e";
         let label = "";
         let dashed = false;
@@ -253,6 +331,7 @@
           color = "#14b8a6";
           const unkId = item.unknown_id || "UNK-XXXX";
           label = `${unkId} • TRACKED`;
+          unknownIdsInFrame.push(unkId);
         } else if (item.identity_type === "STUDENT") {
           color = "#22c55e";
           label = `${item.usn} | ${item.name} (${item.attendance_status}, T:${item.trust_score}, S:${item.current_streak})`;
@@ -260,6 +339,11 @@
           color = "#38bdf8";
           dashed = true;
           label = `VERIFYING LIVENESS (${item.liveness_frames || 0}/${item.liveness_required_frames || 3})`;
+        } else if (action === "VERIFYING_SILENT" || item.identity_type === "VERIFYING_SILENT") {
+          color = "#14b8a6";
+          dashed = true;
+          label = `SCANNING UNREGISTERED (${item.pending_frames || 0}/${item.required_frames || 5})`;
+          hasVerifyingSilent = true;
         } else if (action === "SKIPPED_UNCLEAR" || item.identity_type === "SKIPPED_UNCLEAR") {
           color = "#94a3b8";
           dashed = true;
@@ -294,6 +378,15 @@
         }
       }
 
+      if (unknownIdsInFrame.length > 0 || hasVerifyingSilent) {
+        bannerAlerts.push({
+          kind: "unrecognized",
+          message: UNRECOGNIZED_PROMPT,
+          badge: unknownIdsInFrame.length > 0
+            ? `${unknownIdsInFrame.join(", ")} • TRACKED`
+            : "AWAITING RECOGNITION"
+        });
+      }
       if (hasUnclear) {
         bannerAlerts.push({ kind: "unclear" });
       }
@@ -315,20 +408,21 @@
         }
 
         try {
-          const resp = await fetch("/api/attendance/scan", {
+          const { resp, data } = await safeJsonFetch("/api/attendance/scan", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload)
           });
-          const data = await resp.json();
           if (!resp.ok) {
             log(`Scan error: ${data.error || resp.status}`);
           } else {
             const detections = data.detections || [];
             drawScanResults(detections);
-            statClass.textContent = `Class: #${data.class.id} ${data.class.subject_name}`;
-            statFaces.textContent = `Faces: ${data.face_count}`;
-            statLatency.textContent = `Latency: ${data.latency_ms} ms`;
+            if (data.class) {
+              statClass.textContent = `Class: #${data.class.id} ${data.class.subject_name}`;
+            }
+            statFaces.textContent = `Faces: ${data.face_count ?? detections.length}`;
+            statLatency.textContent = `Latency: ${data.latency_ms ?? "-"} ms`;
 
             if (data.announce_warning) {
               speakWarning(data.announce_warning);
@@ -364,71 +458,150 @@
     }
 
     async function loadClasses(selectId = null) {
-      const resp = await fetch("/api/classes");
-      const data = await resp.json();
-      const list = data.classes || [];
-      classSelect.innerHTML = `<option value="">-- Auto (Today's Active Session) --</option>` +
-        list.map(c => `<option value="${c.id}">#${c.id} ${escapeHtml(c.subject_name)} (${escapeHtml(c.class_date)} ${escapeHtml(c.start_time)})</option>`).join("");
-      if (selectId) classSelect.value = String(selectId);
+      try {
+        const { resp, data } = await safeJsonFetch("/api/classes");
+        if (!resp.ok) return;
+        const list = data.classes || [];
+        classSelect.innerHTML = `<option value="">-- Auto (Today's Active Session) --</option>` +
+          list.map(c => `<option value="${c.id}">#${c.id} ${escapeHtml(c.subject_name)} (${escapeHtml(c.class_date)} ${escapeHtml(c.start_time)})</option>`).join("");
+        if (selectId) classSelect.value = String(selectId);
+      } catch (err) {
+        log(`Failed to load classes: ${err.message}`);
+      }
     }
 
-    async function loadLiveAttendance() {
-      const url = classSelect.value ? `/api/attendance/live?class_id=${classSelect.value}` : "/api/attendance/live";
-      const resp = await fetch(url);
-      const data = await resp.json();
-      const rows = data.records || [];
-      liveCountBadge.textContent = `${rows.length} Record${rows.length === 1 ? "" : "s"}`;
+    async function refreshTables() {
+      try {
+        const liveUrl = classSelect.value ? `/api/attendance/live?class_id=${classSelect.value}` : "/api/attendance/live";
+        const [liveRes, unkRes] = await Promise.all([
+          safeJsonFetch(liveUrl),
+          safeJsonFetch("/api/unknown-students")
+        ]);
 
-      if (rows.length === 0) {
-        liveBody.innerHTML = `<tr><td colspan="6" class="muted">No attendance logged yet today.</td></tr>`;
+        const allRecords = liveRes.resp.ok ? (liveRes.data.records || []) : [];
+        const registeredRows = allRecords.filter(r => r.identity_type === "STUDENT");
+        const unknownAttMap = new Map();
+        for (const r of allRecords) {
+          if (r.identity_type === "UNKNOWN") {
+            unknownAttMap.set(r.identity_id, r.status);
+          }
+        }
+
+        liveCountBadge.textContent = `${registeredRows.length} Registered`;
+        if (registeredRows.length === 0) {
+          liveBody.innerHTML = `<tr><td colspan="6" class="muted">No registered check-ins yet</td></tr>`;
+        } else {
+          liveBody.innerHTML = registeredRows.map(r => {
+            const cls = r.status === "PRESENT" ? "b-present" : (r.status === "LATE" ? "b-late" : "b-frozen");
+            const trustCell = r.trust_score == null
+              ? "-"
+              : (r.trust_score < 60
+                  ? `<span class="badge b-frozen">${r.trust_score}</span>`
+                  : `${r.trust_score}`);
+            return `
+              <tr>
+                <td>${escapeHtml(r.display_usn)}</td>
+                <td>${escapeHtml(r.display_name)}</td>
+                <td><span class="badge ${cls}">${escapeHtml(r.status)}</span>${r.shield_used ? " 🛡️" : ""}</td>
+                <td>${trustCell}</td>
+                <td>${r.current_streak ?? "-"}</td>
+                <td>${escapeHtml(r.last_detected_at)}</td>
+              </tr>
+            `;
+          }).join("");
+        }
+
+        const unknownRows = unkRes.resp.ok ? (unkRes.data.unknown_students || []) : [];
+        unkCountBadge.textContent = `${unknownRows.length} Unregistered`;
+        if (unknownRows.length === 0) {
+          unknownsBody.innerHTML = `<tr><td colspan="5" class="muted">No unregistered walk-ins tracked</td></tr>`;
+        } else {
+          unknownsBody.innerHTML = unknownRows.map(u => {
+            const attStatus = unknownAttMap.get(u.unknown_id);
+            const statusBadge = attStatus
+              ? `<span class="badge ${attStatus === "PRESENT" ? "b-present" : "b-late"}">${escapeHtml(attStatus)}</span>`
+              : `<span class="badge b-unclear">Awaiting Claim</span>`;
+            return `
+              <tr>
+                <td><span class="badge b-unk">${escapeHtml(u.unknown_id)} • TRACKED</span></td>
+                <td>${statusBadge}</td>
+                <td>${u.detection_count}</td>
+                <td>${escapeHtml(u.last_seen)}</td>
+                <td><button type="button" class="teal sm btn-link-unk" data-uid="${escapeHtml(u.unknown_id)}">Link Profile</button></td>
+              </tr>
+            `;
+          }).join("");
+
+          unknownsBody.querySelectorAll(".btn-link-unk").forEach(btn => {
+            btn.addEventListener("click", () => openLinkModal(btn.dataset.uid));
+          });
+        }
+      } catch (err) {
+        log(`Refresh error: ${err.message}`);
+      }
+    }
+
+    function openLinkModal(unknownId) {
+      modalUnknownId.value = unknownId;
+      modalUnknownBadge.textContent = unknownId;
+      modalName.value = "";
+      modalUsn.value = "";
+      modalSection.value = "";
+      modalStatus.textContent = "";
+      linkModal.classList.add("open");
+      modalName.focus();
+    }
+
+    function closeLinkModal() {
+      linkModal.classList.remove("open");
+    }
+
+    btnCloseModal.onclick = closeLinkModal;
+    btnCancelModal.onclick = closeLinkModal;
+    linkModal.addEventListener("click", (e) => {
+      if (e.target === linkModal) closeLinkModal();
+    });
+
+    linkForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const payload = {
+        unknown_id: modalUnknownId.value,
+        name: modalName.value.trim(),
+        usn: modalUsn.value.trim().toUpperCase(),
+        section: modalSection.value.trim()
+      };
+      if (!payload.name || !payload.usn) {
+        modalStatus.textContent = "Full Name and USN are required.";
+        modalStatus.style.color = "#fca5a5";
         return;
       }
-      liveBody.innerHTML = rows.map(r => {
-        const cls = r.status === "PRESENT" ? "b-present" : (r.status === "LATE" ? "b-late" : "b-frozen");
-        const idBadge = r.identity_type === "UNKNOWN"
-          ? `<span class="badge b-unk">${escapeHtml(r.display_usn)} • TRACKED</span>`
-          : escapeHtml(r.display_usn);
-        const trustCell = r.trust_score == null
-          ? "-"
-          : (r.trust_score < 60
-              ? `<span class="badge b-frozen">${r.trust_score}</span>`
-              : `${r.trust_score}`);
-        return `
-          <tr>
-            <td>${idBadge}</td>
-            <td>${escapeHtml(r.display_name)}</td>
-            <td><span class="badge ${cls}">${escapeHtml(r.status)}</span>${r.shield_used ? " 🛡️" : ""}</td>
-            <td>${trustCell}</td>
-            <td>${r.current_streak ?? "-"}</td>
-            <td>${escapeHtml(r.last_detected_at)}</td>
-          </tr>
-        `;
-      }).join("");
-    }
-
-    async function loadUnknowns() {
-      const resp = await fetch("/api/unknown-students");
-      const data = await resp.json();
-      const rows = data.unknown_students || [];
-      unknownsBody.innerHTML = rows.length === 0
-        ? `<tr><td colspan="4" class="muted">No active walk-ins.</td></tr>`
-        : rows.map(u => `
-            <tr>
-              <td><span class="badge b-unk">${escapeHtml(u.unknown_id)} • TRACKED</span></td>
-              <td><span class="badge b-unclear">Awaiting Claim</span></td>
-              <td>${u.detection_count}</td>
-              <td>${escapeHtml(u.last_seen)}</td>
-            </tr>
-          `).join("");
-    }
-
-    function refreshTables() {
-      loadLiveAttendance();
-      loadUnknowns();
-    }
+      modalStatus.textContent = "Linking profile...";
+      modalStatus.style.color = "#94a3b8";
+      try {
+        const { resp, data } = await safeJsonFetch("/api/students/link-unknown", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        if (!resp.ok) {
+          modalStatus.textContent = data.error || "Link failed.";
+          modalStatus.style.color = "#fca5a5";
+          return;
+        }
+        log(`Time-Machine linked ${payload.unknown_id} -> ${payload.usn}`);
+        closeLinkModal();
+        refreshTables();
+      } catch (err) {
+        modalStatus.textContent = `Network error: ${err.message}`;
+        modalStatus.style.color = "#fca5a5";
+      }
+    };
 
     btnStartCam.onclick = async () => {
       try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          return log("Webcam API unavailable in this browser.");
+        }
         stream = await navigator.mediaDevices.getUserMedia({
           video: { width: { ideal: 1280 }, height: { ideal: 720 } },
           audio: false
@@ -471,21 +644,24 @@
     btnCreateClass.onclick = async () => {
       const subject = newSubject.value.trim();
       if (!subject) return log("Enter a subject name first.");
-      const resp = await fetch("/api/classes", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ subject_name: subject })
-      });
-      const data = await resp.json();
-      if (!resp.ok) return log(`Create class failed: ${data.error}`);
-      log(`Created class #${data.class.id}: ${data.class.subject_name}`);
-      newSubject.value = "";
-      await loadClasses(data.class.id);
-      loadLiveAttendance();
+      try {
+        const { resp, data } = await safeJsonFetch("/api/classes", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ subject_name: subject })
+        });
+        if (!resp.ok) return log(`Create class failed: ${data.error || resp.status}`);
+        log(`Created class #${data.class.id}: ${data.class.subject_name}`);
+        newSubject.value = "";
+        await loadClasses(data.class.id);
+        refreshTables();
+      } catch (err) {
+        log(`Create class failed: ${err.message}`);
+      }
     };
 
     btnRefreshLive.onclick = refreshTables;
-    classSelect.onchange = loadLiveAttendance;
+    classSelect.onchange = refreshTables;
 
     loadClasses();
     refreshTables();

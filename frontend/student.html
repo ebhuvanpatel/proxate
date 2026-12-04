@@ -28,13 +28,13 @@
     <div class="page-header">
       <div>
         <h1>Student Face-Scan Portal</h1>
-        <p class="sub">Sign in with your face in RAM to view Trust Score, Streak Armor &amp; attendance history — or self-claim your <code>UNK-XXXX</code> walk-in profile.</p>
+        <p class="sub">Sign in with your face in RAM or with your USN &amp; password to view Trust Score, Streak Armor &amp; attendance history — or claim your <code>UNK-XXXX</code> walk-in profile.</p>
       </div>
       <span class="badge b-privacy">Active Math Code Linked • Zero Photos Stored</span>
     </div>
 
     <div class="grid-2">
-      <!-- Left: Face Login & Fallback Lookup -->
+      <!-- Left: Face Login & Credential Login -->
       <div class="stack">
         <div class="card">
           <div class="card-header">
@@ -53,9 +53,32 @@
             <button id="btnFaceLogin" type="button" disabled>Login with Face</button>
             <button id="btnStopCam" class="secondary" type="button" disabled>Stop</button>
           </div>
+        </div>
 
-          <div style="margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
-            <label for="usnLookup">USN Lookup Fallback (without camera)</label>
+        <div class="card">
+          <div class="card-header">
+            <h3>Credential Sign In (USN &amp; Password)</h3>
+            <span class="badge b-shield">No Camera Needed</span>
+          </div>
+          <form id="credentialLoginForm">
+            <div class="form-grid">
+              <div>
+                <label for="credUsn">USN *</label>
+                <input id="credUsn" placeholder="e.g. 1MS23CS001" required />
+              </div>
+              <div>
+                <label for="credPassword">Password *</label>
+                <input id="credPassword" type="password" placeholder="Enter password" required />
+              </div>
+            </div>
+            <div id="credError" class="muted" style="color:#fca5a5; font-size:0.82rem; margin-bottom:8px;"></div>
+            <div class="controls">
+              <button type="submit">Login with Credentials</button>
+            </div>
+          </form>
+
+          <div style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
+            <label for="usnLookup">Quick Public USN Lookup (Read-Only Fallback)</label>
             <div style="display:flex; gap:8px;">
               <input id="usnLookup" placeholder="Enter USN (e.g. 1MS23CS001)" />
               <button id="btnUsnLookup" class="secondary" type="button" style="white-space:nowrap;">Load Profile</button>
@@ -70,8 +93,8 @@
         <div id="welcomeCard" class="card">
           <h3>Welcome to Your Proxate Portal</h3>
           <p class="muted" style="font-size:0.88rem;">
-            1. Click <strong>Enable Camera</strong> and then <strong>Login with Face</strong> (or enter your USN).<br/>
-            2. If you attended class earlier as an unregistered walk-in, your <code>UNK-XXXX</code> math code will be detected automatically so you can claim your profile and unlock all past attendance.
+            1. Click <strong>Enable Camera</strong> and then <strong>Login with Face</strong>, or sign in with your <strong>USN &amp; Password</strong>.<br/>
+            2. If you attended class earlier as an unregistered walk-in, your <code>UNK-XXXX</code> math code will be detected automatically so you can claim your profile, set a password, and unlock all past attendance.
           </p>
         </div>
 
@@ -103,6 +126,10 @@
                 <label for="claimSection">Section (Optional)</label>
                 <input id="claimSection" placeholder="e.g. A" />
               </div>
+            </div>
+            <div style="margin-bottom:10px;">
+              <label for="claimPassword">Set Login Password (for Credential Sign In)</label>
+              <input id="claimPassword" type="password" placeholder="Optional: choose a password" />
             </div>
             <div id="claimError" class="muted" style="color:#fca5a5; font-size:0.82rem; margin-bottom:8px;"></div>
             <div class="controls">
@@ -179,7 +206,7 @@
 
             <!-- Edit Profile Inline -->
             <details style="margin-top:10px;">
-              <summary style="cursor:pointer; font-size:0.84rem; color:var(--accent); font-weight:600;">Edit My Profile Details</summary>
+              <summary style="cursor:pointer; font-size:0.84rem; color:var(--accent); font-weight:600;">Edit My Profile &amp; Password</summary>
               <form id="editProfileForm" style="margin-top:10px;">
                 <div class="form-grid">
                   <div>
@@ -198,6 +225,10 @@
                     <label for="editSection">Section</label>
                     <input id="editSection" />
                   </div>
+                </div>
+                <div style="margin-bottom:10px;">
+                  <label for="editPassword">New Password (leave blank to keep unchanged)</label>
+                  <input id="editPassword" type="password" placeholder="Enter new password" />
                 </div>
                 <div style="display:flex; gap:10px; align-items:center;">
                   <button type="submit" class="sm">Save Changes</button>
@@ -269,6 +300,11 @@
     const usnLookup = document.getElementById("usnLookup");
     const btnUsnLookup = document.getElementById("btnUsnLookup");
 
+    const credentialLoginForm = document.getElementById("credentialLoginForm");
+    const credUsn = document.getElementById("credUsn");
+    const credPassword = document.getElementById("credPassword");
+    const credError = document.getElementById("credError");
+
     const welcomeCard = document.getElementById("welcomeCard");
     const claimCard = document.getElementById("claimCard");
     const claimUnknownBadge = document.getElementById("claimUnknownBadge");
@@ -278,6 +314,7 @@
     const claimUsn = document.getElementById("claimUsn");
     const claimContact = document.getElementById("claimContact");
     const claimSection = document.getElementById("claimSection");
+    const claimPassword = document.getElementById("claimPassword");
     const claimError = document.getElementById("claimError");
 
     const dashboardView = document.getElementById("dashboardView");
@@ -306,6 +343,7 @@
     const editUsn = document.getElementById("editUsn");
     const editContact = document.getElementById("editContact");
     const editSection = document.getElementById("editSection");
+    const editPassword = document.getElementById("editPassword");
     const editStatus = document.getElementById("editStatus");
 
     let stream = null;
@@ -317,6 +355,17 @@
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
+    }
+
+    async function safeJsonFetch(url, options = {}) {
+      const resp = await fetch(url, options);
+      let data = {};
+      try {
+        data = await resp.json();
+      } catch (_err) {
+        data = {};
+      }
+      return { resp, data };
     }
 
     function showLoginBanner(kind, text) {
@@ -331,11 +380,15 @@
     }
 
     function grabFrameDataUrl() {
-      if (!video.videoWidth || !video.videoHeight) return null;
-      captureCanvas.width = video.videoWidth;
-      captureCanvas.height = video.videoHeight;
-      captureCtx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight);
-      return captureCanvas.toDataURL("image/jpeg", 0.9);
+      try {
+        if (!video.videoWidth || !video.videoHeight) return null;
+        captureCanvas.width = video.videoWidth;
+        captureCanvas.height = video.videoHeight;
+        captureCtx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight);
+        return captureCanvas.toDataURL("image/jpeg", 0.9);
+      } catch (_err) {
+        return null;
+      }
     }
 
     function renderProfileDashboard(profile) {
@@ -353,6 +406,7 @@
       editUsn.value = profile.usn || "";
       editContact.value = profile.contact_info || "";
       editSection.value = profile.section || "";
+      editPassword.value = "";
       editStatus.textContent = "";
 
       const stats = profile.attendance_stats || {};
@@ -429,12 +483,16 @@
       claimCard.style.display = "block";
       claimUnknownId.value = unknownId;
       claimUnknownBadge.textContent = unknownId;
+      claimPassword.value = "";
       claimError.textContent = "";
       claimName.focus();
     }
 
     btnStartCam.onclick = async () => {
       try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          return showLoginBanner("unclear", "Webcam API unavailable in this browser.");
+        }
         stream = await navigator.mediaDevices.getUserMedia({
           video: { width: { ideal: 1280 }, height: { ideal: 720 } },
           audio: false
@@ -478,16 +536,15 @@
           if (i < 2) await new Promise(r => setTimeout(r, 180));
         }
         if (frames.length === 0) {
-          showLoginBanner("unclear", "Could not capture webcam frame.");
+          showLoginBanner("unclear", "Could not capture webcam frame. Ensure camera video is active.");
           return;
         }
 
-        const resp = await fetch("/api/student/face-login", {
+        const { resp, data } = await safeJsonFetch("/api/student/face-login", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ images: frames })
         });
-        const data = await resp.json();
 
         if (resp.status === 403 || data.status === "SPOOF_BLOCKED") {
           loginStatusBadge.textContent = "PROXY BLOCKED";
@@ -518,19 +575,50 @@
       }
     };
 
+    credentialLoginForm.onsubmit = async (e) => {
+      e.preventDefault();
+      credError.textContent = "";
+      const usn = credUsn.value.trim().toUpperCase();
+      const password = credPassword.value;
+      if (!usn || !password) {
+        credError.textContent = "Enter both USN and password.";
+        return;
+      }
+      try {
+        const { resp, data } = await safeJsonFetch("/api/student/credential-login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ usn, password })
+        });
+        if (!resp.ok) {
+          credError.textContent = data.error || "Credential sign-in failed.";
+          return;
+        }
+        loginStatusBadge.textContent = `Signed In: ${data.usn}`;
+        loginStatusBadge.className = "badge b-present";
+        credPassword.value = "";
+        renderProfileDashboard(data.profile || data);
+      } catch (err) {
+        credError.textContent = `Network error: ${err.message}`;
+      }
+    };
+
     btnUsnLookup.onclick = async () => {
       const usn = usnLookup.value.trim().toUpperCase();
       if (!usn) return;
       showLoginBanner(null, null);
-      const resp = await fetch(`/api/students/${encodeURIComponent(usn)}/profile`);
-      const data = await resp.json();
-      if (!resp.ok) {
-        showLoginBanner("unclear", data.error || `No student found for USN '${usn}'.`);
-        return;
+      try {
+        const { resp, data } = await safeJsonFetch(`/api/students/${encodeURIComponent(usn)}/profile`);
+        if (!resp.ok) {
+          showLoginBanner("unclear", data.error || `No student found for USN '${usn}'.`);
+          return;
+        }
+        loginStatusBadge.textContent = `Loaded: ${data.usn}`;
+        loginStatusBadge.className = "badge b-present";
+        renderProfileDashboard(data);
+      } catch (err) {
+        showLoginBanner("unclear", `Network error: ${err.message}`);
       }
-      loginStatusBadge.textContent = `Loaded: ${data.usn}`;
-      loginStatusBadge.className = "badge b-present";
-      renderProfileDashboard(data);
     };
 
     claimForm.onsubmit = async (e) => {
@@ -543,25 +631,31 @@
         contact_info: claimContact.value.trim(),
         section: claimSection.value.trim()
       };
+      const pwd = claimPassword.value.trim();
+      if (pwd) payload.password = pwd;
+
       if (!payload.name || !payload.usn) {
         claimError.textContent = "Full Name and USN are required.";
         return;
       }
 
-      const resp = await fetch("/api/students/link-unknown", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-      const data = await resp.json();
-      if (!resp.ok) {
-        claimError.textContent = data.error || "Could not link profile.";
-        return;
-      }
-      loginStatusBadge.textContent = `Claimed & Linked: ${data.usn}`;
-      loginStatusBadge.className = "badge b-present";
-      if (data.profile) {
-        renderProfileDashboard(data.profile);
+      try {
+        const { resp, data } = await safeJsonFetch("/api/students/link-unknown", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        if (!resp.ok) {
+          claimError.textContent = data.error || "Could not link profile.";
+          return;
+        }
+        loginStatusBadge.textContent = `Claimed & Linked: ${data.usn}`;
+        loginStatusBadge.className = "badge b-present";
+        if (data.profile) {
+          renderProfileDashboard(data.profile);
+        }
+      } catch (err) {
+        claimError.textContent = `Network error: ${err.message}`;
       }
     };
 
@@ -569,25 +663,33 @@
       e.preventDefault();
       if (!activeStudentId) return;
       editStatus.textContent = "Saving...";
-      const resp = await fetch(`/api/students/${encodeURIComponent(activeStudentId)}/profile`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: editName.value.trim(),
-          usn: editUsn.value.trim().toUpperCase(),
-          contact_info: editContact.value.trim(),
-          section: editSection.value.trim()
-        })
-      });
-      const data = await resp.json();
-      if (!resp.ok) {
-        editStatus.textContent = data.error || "Update failed.";
+      const payload = {
+        name: editName.value.trim(),
+        usn: editUsn.value.trim().toUpperCase(),
+        contact_info: editContact.value.trim(),
+        section: editSection.value.trim()
+      };
+      const newPwd = editPassword.value.trim();
+      if (newPwd) payload.password = newPwd;
+
+      try {
+        const { resp, data } = await safeJsonFetch(`/api/students/${encodeURIComponent(activeStudentId)}/profile`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        if (!resp.ok) {
+          editStatus.textContent = data.error || "Update failed.";
+          editStatus.style.color = "#fca5a5";
+          return;
+        }
+        renderProfileDashboard(data);
+        editStatus.textContent = "Profile updated.";
+        editStatus.style.color = "#4ade80";
+      } catch (err) {
+        editStatus.textContent = `Network error: ${err.message}`;
         editStatus.style.color = "#fca5a5";
-        return;
       }
-      renderProfileDashboard(data);
-      editStatus.textContent = "Profile updated.";
-      editStatus.style.color = "#4ade80";
     };
   </script>
 </body>
