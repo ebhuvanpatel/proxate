@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Proxate — Teacher Analytics Dashboard</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="/" class="brand">
+        <span class="brand-mark">P</span>
+        <span>
+          <span class="brand-title">Proxate</span>
+          <span class="brand-sub">Zero-Photo Biometric Attendance</span>
+        </span>
+      </a>
+      <nav class="nav-links">
+        <a href="/" class="nav-link">Live Classroom Scanner</a>
+        <a href="/teacher" class="nav-link active">Teacher Dashboard</a>
+        <a href="/student" class="nav-link">Student Portal</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="page-header">
+      <div>
+        <h1>Teacher Analytics Dashboard</h1>
+        <p class="sub">Real-time attendance KPIs, Trust Score &lt; 60 &amp; Spoof alerts, zero-camera Time-Machine walk-in linking, and security audit logs.</p>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <button id="btnRefreshAll" class="secondary">Refresh Dashboard</button>
+      </div>
+    </div>
+
+    <!-- KPI Cards -->
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">Registered Students</div>
+        <div class="kpi-value" id="kpiStudents">-</div>
+        <div class="kpi-sub">Encrypted centroids in DB</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Today's Present</div>
+        <div class="kpi-value" id="kpiPresent" style="color:var(--ok);">-</div>
+        <div class="kpi-sub">On-time detections</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Today's Late</div>
+        <div class="kpi-value" id="kpiLate" style="color:var(--warn);">-</div>
+        <div class="kpi-sub">Past late threshold</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Active Walk-Ins</div>
+        <div class="kpi-value" id="kpiUnknowns" style="color:var(--teal-light);">-</div>
+        <div class="kpi-sub">Tracked UNK-XXXX profiles</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Unread Alerts</div>
+        <div class="kpi-value" id="kpiUnread" style="color:var(--accent);">-</div>
+        <div class="kpi-sub">Trust &lt; 60 &amp; spoofs</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Blocked Spoofs</div>
+        <div class="kpi-value" id="kpiSpoofs" style="color:var(--err);">-</div>
+        <div class="kpi-sub">Proxy attempts rejected</div>
+      </div>
+    </section>
+
+    <div class="grid-equal">
+      <!-- Left Column: Class Selector, Live Roster, Enrolled Students -->
+      <div class="stack">
+        <div class="card">
+          <div class="card-header">
+            <h3>Class Session &amp; Live Attendance Roster</h3>
+          </div>
+          <div style="display:flex; gap:10px; align-items:end; margin-bottom:12px; flex-wrap:wrap;">
+            <div style="flex:1; min-width:190px;">
+              <label for="classSelect">Filter by Class Session</label>
+              <select id="classSelect"></select>
+            </div>
+            <div style="flex:1; min-width:150px;">
+              <label for="newSubject">New Class Subject</label>
+              <input id="newSubject" placeholder="e.g. CS302 Operating Systems" />
+            </div>
+            <button id="btnCreateClass">Create Class</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID / USN</th>
+                  <th>Name</th>
+                  <th>Status</th>
+                  <th>Trust</th>
+                  <th>Streak</th>
+                  <th>Last Seen</th>
+                </tr>
+              </thead>
+              <tbody id="rosterBody">
+                <tr><td colspan="6" class="muted">Loading roster...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Enrolled Students Overview</h3>
+            <span id="studentCountBadge" class="badge b-shield">0 Students</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>USN</th>
+                  <th>Name</th>
+                  <th>Section</th>
+                  <th>Trust</th>
+                  <th>Streak</th>
+                  <th>Shields</th>
+                </tr>
+              </thead>
+              <tbody id="studentsBody">
+                <tr><td colspan="6" class="muted">Loading students...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Column: Walk-In Time-Machine, Alerts, Audit Logs -->
+      <div class="stack">
+        <div class="card">
+          <div class="card-header">
+            <h3>Zero-Setup Unknown Walk-Ins (<code>UNK-XXXX</code>)</h3>
+            <span class="badge b-unk">Click any row for 5s Time-Machine Link</span>
+          </div>
+          <p class="muted" style="font-size:0.82rem; margin-top:0;">
+            No camera required: click an unregistered walk-in to assign Name, USN &amp; Section and retroactively convert all past attendance &amp; math codes.
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Temp ID</th>
+                  <th>Sightings</th>
+                  <th>Classes</th>
+                  <th>Last Seen</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="unknownsBody">
+                <tr><td colspan="5" class="muted">No active UNK-XXXX walk-ins.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Trust Score &lt; 60 &amp; Spoof Alerts</h3>
+            <label style="display:flex; align-items:center; gap:6px; margin:0; cursor:pointer;">
+              <input type="checkbox" id="chkUnreadOnly" style="width:auto;" />
+              <span>Unread only</span>
+            </label>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Type</th>
+                  <th>Alert Details</th>
+                  <th>Time</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="alertsBody">
+                <tr><td colspan="4" class="muted">No alerts recorded.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Security &amp; Time-Machine Audit Log</h3>
+            <select id="auditActionFilter" style="width:auto; min-width:160px;">
+              <option value="">All Actions</option>
+              <option value="PROXY_SPOOF_BLOCKED">PROXY_SPOOF_BLOCKED</option>
+              <option value="ATTENDANCE_FROZEN_ALERT">ATTENDANCE_FROZEN_ALERT</option>
+              <option value="TIME_MACHINE_LINK">TIME_MACHINE_LINK</option>
+              <option value="CREATE_UNKNOWN_PROFILE">CREATE_UNKNOWN_PROFILE</option>
+              <option value="ENROLL_STUDENT">ENROLL_STUDENT</option>
+            </select>
+          </div>
+          <div class="table-wrap" style="max-height:280px; overflow:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Action</th>
+                  <th>Target</th>
+                  <th>Details</th>
+                  <th>Time</th>
+                </tr>
+              </thead>
+              <tbody id="auditBody">
+                <tr><td colspan="4" class="muted">Loading audit logs...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- 5-Second Time-Machine Modal -->
+  <div id="linkModal" class="modal-backdrop">
+    <div class="modal-card">
+      <div class="card-header">
+        <h3>Time-Machine Link: <span id="modalUnknownBadge" class="badge b-unk">UNK-XXXX</span></h3>
+        <button id="btnCloseModal" class="secondary sm" type="button">Close</button>
+      </div>
+      <p class="muted" style="font-size:0.82rem; margin-top:0;">
+        Enter the student's details to create/link their profile and retroactively transfer all <code>UNK-XXXX</code> attendance and encrypted math embeddings.
+      </p>
+      <form id="linkForm">
+        <input type="hidden" id="modalUnknownId" />
+        <div style="margin-bottom:10px;">
+          <label for="modalExistingStudent">Optional: Link to Existing Enrolled Student</label>
+          <select id="modalExistingStudent">
+            <option value="">-- Create New Student Below --</option>
+          </select>
+        </div>
+        <div id="newStudentFields">
+          <div style="margin-bottom:10px;">
+            <label for="modalName">Full Name *</label>
+            <input id="modalName" placeholder="e.g. Aarav Sharma" />
+          </div>
+          <div class="form-grid">
+            <div>
+              <label for="modalUsn">USN *</label>
+              <input id="modalUsn" placeholder="e.g. 1MS23CS001" />
+            </div>
+            <div>
+              <label for="modalSection">Section</label>
+              <input id="modalSection" placeholder="e.g. A" />
+            </div>
+          </div>
+        </div>
+        <div id="modalStatus" class="muted" style="font-size:0.82rem; margin-bottom:10px;"></div>
+        <div class="controls" style="justify-content:flex-end;">
+          <button type="button" id="btnCancelModal" class="secondary">Cancel</button>
+          <button type="submit" id="btnSubmitLink" class="teal">Confirm Time-Machine Link</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script>
+    const kpiStudents = document.getElementById("kpiStudents");
+    const kpiPresent = document.getElementById("kpiPresent");
+    const kpiLate = document.getElementById("kpiLate");
+    const kpiUnknowns = document.getElementById("kpiUnknowns");
+    const kpiUnread = document.getElementById("kpiUnread");
+    const kpiSpoofs = document.getElementById("kpiSpoofs");
+
+    const classSelect = document.getElementById("classSelect");
+    const newSubject = document.getElementById("newSubject");
+    const btnCreateClass = document.getElementById("btnCreateClass");
+    const btnRefreshAll = document.getElementById("btnRefreshAll");
+
+    const rosterBody = document.getElementById("rosterBody");
+    const studentsBody = document.getElementById("studentsBody");
+    const studentCountBadge = document.getElementById("studentCountBadge");
+    const unknownsBody = document.getElementById("unknownsBody");
+    const alertsBody = document.getElementById("alertsBody");
+    const chkUnreadOnly = document.getElementById("chkUnreadOnly");
+    const auditBody = document.getElementById("auditBody");
+    const auditActionFilter = document.getElementById("auditActionFilter");
+
+    const linkModal = document.getElementById("linkModal");
+    const modalUnknownBadge = document.getElementById("modalUnknownBadge");
+    const modalUnknownId = document.getElementById("modalUnknownId");
+    const modalExistingStudent = document.getElementById("modalExistingStudent");
+    const newStudentFields = document.getElementById("newStudentFields");
+    const modalName = document.getElementById("modalName");
+    const modalUsn = document.getElementById("modalUsn");
+    const modalSection = document.getElementById("modalSection");
+    const modalStatus = document.getElementById("modalStatus");
+    const linkForm = document.getElementById("linkForm");
+    const btnCloseModal = document.getElementById("btnCloseModal");
+    const btnCancelModal = document.getElementById("btnCancelModal");
+
+    let cachedStudents = [];
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    async function loadOverview() {
+      const resp = await fetch("/api/teacher/overview");
+      const data = await resp.json();
+      kpiStudents.textContent = data.registered_students ?? 0;
+      kpiPresent.textContent = data.today_present ?? 0;
+      kpiLate.textContent = data.today_late ?? 0;
+      kpiUnknowns.textContent = data.active_unknowns ?? 0;
+      kpiUnread.textContent = data.unread_alerts ?? 0;
+      kpiSpoofs.textContent = data.blocked_spoof_attempts ?? 0;
+    }
+
+    async function loadClasses(selectId = null) {
+      const resp = await fetch("/api/classes");
+      const data = await resp.json();
+      const list = data.classes || [];
+      classSelect.innerHTML = `<option value="">-- Today's Live Sessions --</option>` +
+        list.map(c => `<option value="${c.id}">#${c.id} ${escapeHtml(c.subject_name)} (${escapeHtml(c.class_date)} ${escapeHtml(c.start_time)})</option>`).join("");
+      if (selectId) classSelect.value = String(selectId);
+    }
+
+    async function loadRoster() {
+      const url = classSelect.value ? `/api/attendance/live?class_id=${classSelect.value}` : "/api/attendance/live";
+      const resp = await fetch(url);
+      const data = await resp.json();
+      const rows = data.records || [];
+      if (rows.length === 0) {
+        rosterBody.innerHTML = `<tr><td colspan="6" class="muted">No attendance records for this view.</td></tr>`;
+        return;
+      }
+      rosterBody.innerHTML = rows.map(r => {
+        const cls = r.status === "PRESENT" ? "b-present" : (r.status === "LATE" ? "b-late" : "b-frozen");
+        const idBadge = r.identity_type === "UNKNOWN"
+          ? `<span class="badge b-unk">${escapeHtml(r.display_usn)} • TRACKED</span>`
+          : escapeHtml(r.display_usn);
+        const trustCell = r.trust_score == null
+          ? "-"
+          : (r.trust_score < 60 ? `<span class="badge b-frozen">${r.trust_score}</span>` : r.trust_score);
+        return `
+          <tr>
+            <td>${idBadge}</td>
+            <td>${escapeHtml(r.display_name)}</td>
+            <td><span class="badge ${cls}">${escapeHtml(r.status)}</span>${r.shield_used ? " 🛡️" : ""}</td>
+            <td>${trustCell}</td>
+            <td>${r.current_streak ?? "-"}</td>
+            <td>${escapeHtml(r.last_detected_at)}</td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    async function loadStudents() {
+      const resp = await fetch("/api/students");
+      const data = await resp.json();
+      cachedStudents = data.students || [];
+      studentCountBadge.textContent = `${cachedStudents.length} Student${cachedStudents.length === 1 ? "" : "s"}`;
+
+      if (cachedStudents.length === 0) {
+        studentsBody.innerHTML = `<tr><td colspan="6" class="muted">No students enrolled yet.</td></tr>`;
+      } else {
+        studentsBody.innerHTML = cachedStudents.map(s => `
+          <tr>
+            <td>${escapeHtml(s.usn)}</td>
+            <td>${escapeHtml(s.full_name)}</td>
+            <td>${escapeHtml(s.section || "-")}</td>
+            <td>${s.trust_score < 60 ? `<span class="badge b-frozen">${s.trust_score} (FROZEN)</span>` : s.trust_score}</td>
+            <td>${s.current_streak}</td>
+            <td>${s.available_shields}</td>
+          </tr>
+        `).join("");
+      }
+
+      modalExistingStudent.innerHTML = `<option value="">-- Create New Student Below --</option>` +
+        cachedStudents.map(s => `<option value="${escapeHtml(s.student_id)}">${escapeHtml(s.usn)} — ${escapeHtml(s.full_name)}</option>`).join("");
+    }
+
+    async function loadUnknowns() {
+      const resp = await fetch("/api/unknown-students");
+      const data = await resp.json();
+      const rows = data.unknown_students || [];
+      if (rows.length === 0) {
+        unknownsBody.innerHTML = `<tr><td colspan="5" class="muted">No active UNK-XXXX walk-ins.</td></tr>`;
+        return;
+      }
+      unknownsBody.innerHTML = rows.map(u => `
+        <tr class="clickable-row" data-uid="${escapeHtml(u.unknown_id)}">
+          <td><span class="badge b-unk">${escapeHtml(u.unknown_id)} • TRACKED</span></td>
+          <td>${u.detection_count}</td>
+          <td>${u.attendance_count}</td>
+          <td>${escapeHtml(u.last_seen)}</td>
+          <td><button type="button" class="teal sm btn-open-link" data-uid="${escapeHtml(u.unknown_id)}">Link Student</button></td>
+        </tr>
+      `).join("");
+
+      unknownsBody.querySelectorAll("tr.clickable-row").forEach(tr => {
+        tr.addEventListener("click", () => openLinkModal(tr.dataset.uid));
+      });
+    }
+
+    async function loadAlerts() {
+      const url = chkUnreadOnly.checked ? "/api/notifications?unread_only=1" : "/api/notifications";
+      const resp = await fetch(url);
+      const data = await resp.json();
+      const rows = data.notifications || [];
+      if (rows.length === 0) {
+        alertsBody.innerHTML = `<tr><td colspan="4" class="muted">No alerts found.</td></tr>`;
+        return;
+      }
+      alertsBody.innerHTML = rows.map(n => {
+        const isSpoofOrTrust = n.notification_type === "SPOOF_PROXY_ATTEMPT" || n.notification_type === "TRUST_SCORE_ALERT";
+        const badgeCls = isSpoofOrTrust ? "b-spoof" : "b-shield";
+        const actionBtn = n.is_read
+          ? `<span class="badge b-unclear">Read</span>`
+          : `<button type="button" class="secondary sm btn-mark-read" data-id="${n.id}">Mark Read</button>`;
+        return `
+          <tr style="${n.is_read ? "opacity:0.6;" : ""}">
+            <td><span class="badge ${badgeCls}">${escapeHtml(n.notification_type)}</span></td>
+            <td>${escapeHtml(n.message)}</td>
+            <td>${escapeHtml(n.created_at)}</td>
+            <td>${actionBtn}</td>
+          </tr>
+        `;
+      }).join("");
+
+      alertsBody.querySelectorAll(".btn-mark-read").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          await fetch(`/api/notifications/${btn.dataset.id}/read`, { method: "POST" });
+          refreshAll();
+        });
+      });
+    }
+
+    async function loadAuditLogs() {
+      const action = auditActionFilter.value;
+      const url = action ? `/api/audit-logs?action=${encodeURIComponent(action)}` : "/api/audit-logs";
+      const resp = await fetch(url);
+      const data = await resp.json();
+      const rows = data.audit_logs || [];
+      if (rows.length === 0) {
+        auditBody.innerHTML = `<tr><td colspan="4" class="muted">No audit logs.</td></tr>`;
+        return;
+      }
+      auditBody.innerHTML = rows.map(a => `
+        <tr>
+          <td><span class="badge ${a.action === "PROXY_SPOOF_BLOCKED" || a.action === "ATTENDANCE_FROZEN_ALERT" ? "b-spoof" : "b-unclear"}">${escapeHtml(a.action)}</span></td>
+          <td>${escapeHtml(a.target_id || "-")}</td>
+          <td>${escapeHtml(a.details || "")}</td>
+          <td>${escapeHtml(a.created_at)}</td>
+        </tr>
+      `).join("");
+    }
+
+    function openLinkModal(unknownId) {
+      modalUnknownId.value = unknownId;
+      modalUnknownBadge.textContent = unknownId;
+      modalExistingStudent.value = "";
+      newStudentFields.style.display = "block";
+      modalName.value = "";
+      modalUsn.value = "";
+      modalSection.value = "";
+      modalStatus.textContent = "";
+      linkModal.classList.add("open");
+      modalName.focus();
+    }
+
+    function closeLinkModal() {
+      linkModal.classList.remove("open");
+    }
+
+    modalExistingStudent.onchange = () => {
+      newStudentFields.style.display = modalExistingStudent.value ? "none" : "block";
+    };
+
+    btnCloseModal.onclick = closeLinkModal;
+    btnCancelModal.onclick = closeLinkModal;
+    linkModal.addEventListener("click", (e) => {
+      if (e.target === linkModal) closeLinkModal();
+    });
+
+    linkForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const unknown_id = modalUnknownId.value;
+      const existingSid = modalExistingStudent.value;
+      const payload = { unknown_id };
+
+      if (existingSid) {
+        payload.student_id = existingSid;
+      } else {
+        const name = modalName.value.trim();
+        const usn = modalUsn.value.trim().toUpperCase();
+        const section = modalSection.value.trim();
+        if (!name || !usn) {
+          modalStatus.textContent = "Please enter both Full Name and USN.";
+          modalStatus.style.color = "#fca5a5";
+          return;
+        }
+        payload.name = name;
+        payload.usn = usn;
+        if (section) payload.section = section;
+      }
+
+      modalStatus.textContent = "Running Time-Machine link...";
+      modalStatus.style.color = "#94a3b8";
+
+      const resp = await fetch("/api/students/link-unknown", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        modalStatus.textContent = data.error || "Time-Machine link failed.";
+        modalStatus.style.color = "#fca5a5";
+        return;
+      }
+      closeLinkModal();
+      refreshAll();
+    };
+
+    btnCreateClass.onclick = async () => {
+      const subject = newSubject.value.trim();
+      if (!subject) return;
+      const resp = await fetch("/api/classes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ subject_name: subject })
+      });
+      const data = await resp.json();
+      if (resp.ok) {
+        newSubject.value = "";
+        await loadClasses(data.class.id);
+        refreshAll();
+      }
+    };
+
+    function refreshAll() {
+      loadOverview();
+      loadRoster();
+      loadStudents();
+      loadUnknowns();
+      loadAlerts();
+      loadAuditLogs();
+    }
+
+    btnRefreshAll.onclick = refreshAll;
+    classSelect.onchange = loadRoster;
+    chkUnreadOnly.onchange = loadAlerts;
+    auditActionFilter.onchange = loadAuditLogs;
+
+    loadClasses();
+    refreshAll();
+  </script>
+</body>
+</html>

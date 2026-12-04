@@ -1,0 +1,771 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Proxate — Phase 3 Unified Live Attendance &amp; Auto-ID Test</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    h1 { margin: 0 0 6px; font-size: 1.4rem; }
+    h3 { margin: 0 0 10px; font-size: 1rem; }
+    .sub { color: var(--muted); font-size: 0.9rem; margin-bottom: 18px; }
+    .grid {
+      display: grid;
+      grid-template-columns: minmax(340px, 660px) 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+    @media (max-width: 1024px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .video-wrap {
+      position: relative;
+      width: 100%;
+      background: #020617;
+      border-radius: 8px;
+      overflow: hidden;
+      aspect-ratio: 4 / 3;
+    }
+    video, canvas.overlay {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+    canvas.overlay { pointer-events: none; }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+      align-items: center;
+    }
+    button {
+      background: #0284c7;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 0.85rem;
+    }
+    button:hover { opacity: 0.92; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.secondary { background: #334155; }
+    button.active { background: #16a34a; }
+    button.warn { background: #d97706; }
+    .stats {
+      margin-top: 10px;
+      font-size: 0.84rem;
+      color: var(--muted);
+      display: flex;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .form-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    label {
+      display: block;
+      font-size: 0.78rem;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    input, select {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--text);
+      font-size: 0.88rem;
+    }
+    .thumbs {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin: 10px 0;
+      min-height: 54px;
+    }
+    .thumbs img {
+      width: 68px;
+      height: 51px;
+      object-fit: cover;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+    }
+    .log {
+      margin-top: 12px;
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.78rem;
+      max-height: 170px;
+      overflow: auto;
+      white-space: pre-wrap;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.81rem;
+      margin-top: 6px;
+    }
+    th, td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    th { color: var(--muted); font-weight: 600; }
+    .badge {
+      display: inline-block;
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-size: 0.72rem;
+      font-weight: 700;
+    }
+    .b-present { background: rgba(34,197,94,0.18); color: #4ade80; }
+    .b-late { background: rgba(245,158,11,0.18); color: #fbbf24; }
+    .b-unk { background: rgba(20,184,166,0.18); color: #2dd4bf; border: 1px solid rgba(20,184,166,0.45); }
+    .b-unclear { background: rgba(148,163,184,0.18); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.4); }
+    .b-spoof { background: rgba(239,68,68,0.22); color: #fca5a5; border: 1px solid rgba(239,68,68,0.5); }
+    .alert-banner {
+      margin-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .alert-item {
+      padding: 9px 12px;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .alert-spoof {
+      background: rgba(239, 68, 68, 0.2);
+      border: 1px solid #ef4444;
+      color: #fecaca;
+    }
+    .alert-unclear {
+      background: rgba(148, 163, 184, 0.14);
+      border: 1px solid rgba(148, 163, 184, 0.45);
+      color: #e2e8f0;
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <h1>Proxate — Phase 3 Unified Live Attendance, Auto-ID &amp; Time-Machine</h1>
+  <div class="sub">Zero manual mode switching: every frame automatically recognizes enrolled students, assigns <code>UNK-XXXX</code> IDs to unregistered faces, updates golden samples, and computes Trust Scores &amp; Streaks in RAM.</div>
+
+  <div class="grid">
+    <div style="display:flex; flex-direction:column; gap:16px;">
+      <div class="card">
+        <div style="display:flex; gap:10px; align-items:end; margin-bottom:10px; flex-wrap:wrap;">
+          <div style="flex:1; min-width:170px;">
+            <label for="classSelect">Active Class Session</label>
+            <select id="classSelect"></select>
+          </div>
+          <div style="flex:1; min-width:150px;">
+            <label for="newSubject">New Class Subject</label>
+            <input id="newSubject" placeholder="e.g. CS301 Computer Vision" />
+          </div>
+          <button id="btnCreateClass" class="secondary">Start Class</button>
+        </div>
+
+        <div class="video-wrap">
+          <video id="video" autoplay playsinline muted></video>
+          <canvas id="overlay" class="overlay"></canvas>
+        </div>
+
+        <div id="alertBanner" class="alert-banner" style="display:none;"></div>
+
+        <div class="controls">
+          <button id="btnStartCam">Start Unified Auto-Scan</button>
+          <button id="btnStopCam" class="secondary" disabled>Stop Webcam</button>
+        </div>
+        <div class="stats">
+          <span id="statMode">Status: Idle</span>
+          <span id="statClass">Class: Auto</span>
+          <span id="statFaces">Faces: 0</span>
+          <span id="statLatency">Latency: - ms</span>
+        </div>
+        <div class="log" id="logBox">Ready. Click "Start Unified Auto-Scan" to run automatic recognition &amp; Auto-ID.</div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <h3 style="margin:0;">Live Today's Attendance</h3>
+          <button id="btnRefreshLive" class="secondary">Refresh</button>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>ID / USN</th>
+              <th>Name</th>
+              <th>Status</th>
+              <th>Trust</th>
+              <th>Streak</th>
+              <th>Last Seen</th>
+            </tr>
+          </thead>
+          <tbody id="liveBody">
+            <tr><td colspan="6" style="color:var(--muted);">Loading...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div style="display:flex; flex-direction:column; gap:16px;">
+      <div class="card">
+        <h3>Enroll Student (Auto Time-Machine Enabled)</h3>
+        <div class="form-grid">
+          <div>
+            <label for="usn">USN *</label>
+            <input id="usn" placeholder="e.g. 1MS23CS001" />
+          </div>
+          <div>
+            <label for="fullName">Full Name *</label>
+            <input id="fullName" placeholder="e.g. Aarav Sharma" />
+          </div>
+          <div>
+            <label for="email">Email</label>
+            <input id="email" placeholder="aarav@example.edu" />
+          </div>
+          <div>
+            <label for="section">Section</label>
+            <input id="section" placeholder="e.g. A" />
+          </div>
+        </div>
+        <div style="margin-bottom:8px;">
+          <label for="enrollUnknownId">Optional UNK-XXXX to Link (leave blank for biometric auto-match)</label>
+          <select id="enrollUnknownId">
+            <option value="">-- Auto-detect matching UNK profile --</option>
+          </select>
+        </div>
+        <div class="controls">
+          <button id="btnCaptureFrame" class="warn" disabled>Capture Frame (0/5)</button>
+          <button id="btnClearFrames" class="secondary">Clear</button>
+          <button id="btnEnroll" disabled>Enroll &amp; Link</button>
+        </div>
+        <div class="thumbs" id="thumbs"></div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <h3 style="margin:0;">Active Unregistered Profiles (UNK-XXXX)</h3>
+          <button id="btnRefreshUnknowns" class="secondary">Refresh</button>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Temp ID</th>
+              <th>Sightings</th>
+              <th>Classes</th>
+              <th>Last Seen</th>
+            </tr>
+          </thead>
+          <tbody id="unknownsBody">
+            <tr><td colspan="4" style="color:var(--muted);">None yet.</td></tr>
+          </tbody>
+        </table>
+        <div class="controls" style="margin-top:10px;">
+          <select id="tmUnknownSelect" style="flex:1; min-width:120px;">
+            <option value="">Select UNK-XXXX</option>
+          </select>
+          <select id="tmStudentSelect" style="flex:1; min-width:140px;">
+            <option value="">Select Enrolled Student</option>
+          </select>
+          <button id="btnTimeMachine" class="warn">Time-Machine Link</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <h3 style="margin:0;">Enrolled Students</h3>
+          <button id="btnRefreshStudents" class="secondary">Refresh</button>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>USN</th>
+              <th>Name</th>
+              <th>Embeddings</th>
+              <th>Trust</th>
+              <th>Streak</th>
+              <th>Shields</th>
+            </tr>
+          </thead>
+          <tbody id="studentsBody">
+            <tr><td colspan="6" style="color:var(--muted);">Loading...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <canvas id="captureCanvas" style="display:none;"></canvas>
+
+  <script>
+    const video = document.getElementById("video");
+    const overlay = document.getElementById("overlay");
+    const overlayCtx = overlay.getContext("2d");
+    const captureCanvas = document.getElementById("captureCanvas");
+    const captureCtx = captureCanvas.getContext("2d");
+
+    const classSelect = document.getElementById("classSelect");
+    const newSubject = document.getElementById("newSubject");
+    const btnCreateClass = document.getElementById("btnCreateClass");
+    const btnStartCam = document.getElementById("btnStartCam");
+    const btnStopCam = document.getElementById("btnStopCam");
+    const btnCaptureFrame = document.getElementById("btnCaptureFrame");
+    const btnClearFrames = document.getElementById("btnClearFrames");
+    const btnEnroll = document.getElementById("btnEnroll");
+    const btnRefreshLive = document.getElementById("btnRefreshLive");
+    const btnRefreshUnknowns = document.getElementById("btnRefreshUnknowns");
+    const btnRefreshStudents = document.getElementById("btnRefreshStudents");
+    const btnTimeMachine = document.getElementById("btnTimeMachine");
+
+    const enrollUnknownId = document.getElementById("enrollUnknownId");
+    const tmUnknownSelect = document.getElementById("tmUnknownSelect");
+    const tmStudentSelect = document.getElementById("tmStudentSelect");
+
+    const statMode = document.getElementById("statMode");
+    const statClass = document.getElementById("statClass");
+    const statFaces = document.getElementById("statFaces");
+    const statLatency = document.getElementById("statLatency");
+    const alertBanner = document.getElementById("alertBanner");
+    const logBox = document.getElementById("logBox");
+    const thumbs = document.getElementById("thumbs");
+
+    const liveBody = document.getElementById("liveBody");
+    const unknownsBody = document.getElementById("unknownsBody");
+    const studentsBody = document.getElementById("studentsBody");
+
+    let stream = null;
+    let scanning = false;
+    let capturedFrames = [];
+
+    function log(msg) {
+      const ts = new Date().toLocaleTimeString();
+      logBox.textContent = `[${ts}] ${msg}\n` + logBox.textContent.slice(0, 3500);
+    }
+
+    function grabFrameDataUrl() {
+      if (!video.videoWidth || !video.videoHeight) return null;
+      captureCanvas.width = video.videoWidth;
+      captureCanvas.height = video.videoHeight;
+      captureCtx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight);
+      return captureCanvas.toDataURL("image/jpeg", 0.9);
+    }
+
+    function clearOverlay() {
+      if (video.videoWidth && video.videoHeight) {
+        overlay.width = video.videoWidth;
+        overlay.height = video.videoHeight;
+      }
+      overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function renderAlertBanner(alerts) {
+      if (!alerts || alerts.length === 0) {
+        alertBanner.style.display = "none";
+        alertBanner.innerHTML = "";
+        return;
+      }
+      alertBanner.style.display = "flex";
+      alertBanner.innerHTML = alerts.map(a => {
+        if (a.kind === "spoof") {
+          return `<div class="alert-item alert-spoof"><span>PROXY BLOCKED (${escapeHtml(a.reason)})${a.matched ? ` — Student: ${escapeHtml(a.matched)}` : ""}</span><span class="badge b-spoof">SPOOF ALERT</span></div>`;
+        }
+        return `<div class="alert-item alert-unclear"><span>FACE UNCLEAR — LOOK AT CAMERA</span><span class="badge b-unclear">QUALITY CHECK</span></div>`;
+      }).join("");
+    }
+
+    function drawScanResults(detections) {
+      clearOverlay();
+      const bannerAlerts = [];
+      let hasUnclear = false;
+
+      for (const item of detections) {
+        const [x, y, w, h] = item.bbox;
+        let color = "#22c55e";
+        let label = "";
+        let dashed = false;
+
+        const action = item.action || item.attendance_action;
+
+        if (action === "PROXY_SPOOF_BLOCKED" || item.identity_type === "SPOOF_BLOCKED" || item.spoof_blocked) {
+          color = "#ef4444";
+          const reason = item.spoof_reason || item.liveness?.spoof_reason || "spoof";
+          const matched = item.matched_student || item.usn || "";
+          label = `PROXY BLOCKED (${reason})`;
+          bannerAlerts.push({ kind: "spoof", reason, matched });
+        } else if (item.identity_type === "UNKNOWN") {
+          color = "#14b8a6";
+          const unkId = item.unknown_id || "UNK-XXXX";
+          label = `${unkId} • TRACKED`;
+        } else if (item.identity_type === "STUDENT") {
+          color = "#22c55e";
+          label = `${item.usn} | ${item.name} (${item.attendance_status}, T:${item.trust_score}, S:${item.current_streak})`;
+        } else if (action === "VERIFYING_LIVENESS" || item.identity_type === "VERIFYING_LIVENESS") {
+          color = "#38bdf8";
+          dashed = true;
+          label = `VERIFYING LIVENESS (${item.liveness_frames || 0}/${item.liveness_required_frames || 3})`;
+        } else if (action === "SKIPPED_UNCLEAR" || item.identity_type === "SKIPPED_UNCLEAR") {
+          color = "#94a3b8";
+          dashed = true;
+          label = "FACE UNCLEAR — LOOK AT CAMERA";
+          hasUnclear = true;
+        } else {
+          // Silent filtering for VERIFYING_SILENT
+          continue;
+        }
+
+        overlayCtx.save();
+        overlayCtx.strokeStyle = color;
+        overlayCtx.lineWidth = 3;
+        if (dashed) {
+          overlayCtx.setLineDash([6, 4]);
+        }
+        overlayCtx.strokeRect(x, y, w, h);
+        overlayCtx.restore();
+
+        overlayCtx.font = "bold 13px system-ui, sans-serif";
+        const textW = overlayCtx.measureText(label).width;
+        const labelY = Math.max(22, y - 6);
+        overlayCtx.fillStyle = "rgba(15, 23, 42, 0.90)";
+        overlayCtx.fillRect(x, labelY - 16, textW + 10, 22);
+        overlayCtx.fillStyle = color;
+        overlayCtx.fillText(label, x + 5, labelY);
+
+        if (item.landmarks) {
+          overlayCtx.fillStyle = color;
+          for (const pt of Object.values(item.landmarks)) {
+            overlayCtx.beginPath();
+            overlayCtx.arc(pt[0], pt[1], 3, 0, Math.PI * 2);
+            overlayCtx.fill();
+          }
+        }
+      }
+
+      if (hasUnclear) {
+        bannerAlerts.push({ kind: "unclear" });
+      }
+      renderAlertBanner(bannerAlerts);
+    }
+
+    async function unifiedScanLoop() {
+      let tick = 0;
+      while (scanning && stream) {
+        const img = grabFrameDataUrl();
+        if (!img) {
+          await new Promise(r => setTimeout(r, 150));
+          continue;
+        }
+
+        const payload = { image: img };
+        if (classSelect.value) {
+          payload.class_id = Number(classSelect.value);
+        }
+
+        try {
+          const resp = await fetch("/api/attendance/scan", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          });
+          const data = await resp.json();
+          if (!resp.ok) {
+            log(`Scan error: ${data.error || resp.status}`);
+          } else {
+            drawScanResults(data.detections || []);
+            statClass.textContent = `Class: #${data.class.id} ${data.class.subject_name}`;
+            statFaces.textContent = `Faces: ${data.face_count}`;
+            statLatency.textContent = `Latency: ${data.latency_ms} ms`;
+
+            for (const d of (data.detections || [])) {
+              const dAction = d.action || d.attendance_action;
+              if (dAction === "PROXY_SPOOF_BLOCKED") {
+                const reason = d.spoof_reason || d.liveness?.spoof_reason || "spoof";
+                log(`PROXY BLOCKED (${reason})${d.matched_student || d.usn ? ` — ${d.matched_student || d.usn} Trust=${d.trust_score}` : ""}`);
+                refreshAllTables();
+              } else if (dAction === "MARKED_NEW" || dAction === "MARKED_NEW_UNKNOWN") {
+                log(`Marked ${d.attendance_status}: ${d.usn || d.unknown_id} (${d.name})`);
+                refreshAllTables();
+              } else if (d.golden_sample_updated) {
+                log(`Golden sample updated for ${d.usn}.`);
+              }
+            }
+          }
+        } catch (err) {
+          log(`Network error: ${err.message}`);
+        }
+
+        tick += 1;
+        if (tick % 8 === 0) refreshAllTables();
+        await new Promise(r => setTimeout(r, 450));
+      }
+      clearOverlay();
+    }
+
+    btnStartCam.onclick = async () => {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+        video.srcObject = stream;
+        scanning = true;
+        btnStartCam.disabled = true;
+        btnStartCam.classList.add("active");
+        btnStopCam.disabled = false;
+        btnCaptureFrame.disabled = false;
+        statMode.textContent = "Status: Unified Auto-Scan Active";
+        log("Webcam started — running unified recognition & Auto-ID.");
+        unifiedScanLoop();
+      } catch (err) {
+        log(`Camera error: ${err.message}`);
+      }
+    };
+
+    btnStopCam.onclick = () => {
+      scanning = false;
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+      video.srcObject = null;
+      btnStartCam.disabled = false;
+      btnStartCam.classList.remove("active");
+      btnStopCam.disabled = true;
+      btnCaptureFrame.disabled = true;
+      statMode.textContent = "Status: Idle";
+      clearOverlay();
+      renderAlertBanner([]);
+      log("Webcam stopped.");
+    };
+
+    btnCreateClass.onclick = async () => {
+      const subject = newSubject.value.trim();
+      if (!subject) return log("Enter a subject name first.");
+      const resp = await fetch("/api/classes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ subject_name: subject })
+      });
+      const data = await resp.json();
+      if (!resp.ok) return log(`Create class failed: ${data.error}`);
+      log(`Created class #${data.class.id}: ${data.class.subject_name}`);
+      newSubject.value = "";
+      await loadClasses(data.class.id);
+    };
+
+    function renderThumbs() {
+      thumbs.innerHTML = "";
+      capturedFrames.forEach((src) => {
+        const img = document.createElement("img");
+        img.src = src;
+        thumbs.appendChild(img);
+      });
+      btnCaptureFrame.textContent = `Capture Frame (${capturedFrames.length}/5)`;
+      btnCaptureFrame.disabled = !stream || capturedFrames.length >= 5;
+      btnEnroll.disabled = capturedFrames.length === 0;
+    }
+
+    btnCaptureFrame.onclick = () => {
+      if (capturedFrames.length >= 5) return;
+      const frameUrl = grabFrameDataUrl();
+      if (!frameUrl) return;
+      capturedFrames.push(frameUrl);
+      renderThumbs();
+    };
+
+    btnClearFrames.onclick = () => {
+      capturedFrames = [];
+      renderThumbs();
+    };
+
+    btnEnroll.onclick = async () => {
+      const payload = {
+        usn: document.getElementById("usn").value.trim(),
+        name: document.getElementById("fullName").value.trim(),
+        email: document.getElementById("email").value.trim(),
+        section: document.getElementById("section").value.trim(),
+        images: capturedFrames
+      };
+      if (enrollUnknownId.value) {
+        payload.unknown_id = enrollUnknownId.value;
+      }
+      btnEnroll.disabled = true;
+      try {
+        const resp = await fetch("/api/students/enroll", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          log(`Enroll failed: ${data.error || resp.status}`);
+        } else {
+          let msg = `Enrolled ${data.student.usn} (${data.student.student_id})`;
+          if (data.time_machine_linked) {
+            msg += ` | Time-Machine linked ${data.time_machine_linked.unknown_id} (${data.time_machine_linked.transferred_attendance_count} records transferred)`;
+          }
+          log(msg);
+          capturedFrames = [];
+          renderThumbs();
+          refreshAllTables();
+        }
+      } finally {
+        btnEnroll.disabled = capturedFrames.length === 0;
+      }
+    };
+
+    btnTimeMachine.onclick = async () => {
+      const unknown_id = tmUnknownSelect.value;
+      const student_id = tmStudentSelect.value;
+      if (!unknown_id || !student_id) {
+        return log("Select both an UNK-XXXX profile and an enrolled student.");
+      }
+      const resp = await fetch("/api/students/link-unknown", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ unknown_id, student_id })
+      });
+      const data = await resp.json();
+      if (!resp.ok) return log(`Time-Machine failed: ${data.error}`);
+      log(`Time-Machine linked ${data.unknown_id} -> ${data.usn} (${data.transferred_attendance_count} records).`);
+      refreshAllTables();
+    };
+
+    async function loadClasses(selectId = null) {
+      const resp = await fetch("/api/classes");
+      const data = await resp.json();
+      const list = data.classes || [];
+      classSelect.innerHTML = `<option value="">-- Auto (Today's Active Session) --</option>` +
+        list.map(c => `<option value="${c.id}">#${c.id} ${c.subject_name} (${c.class_date} ${c.start_time})</option>`).join("");
+      if (selectId) classSelect.value = String(selectId);
+    }
+
+    async function loadLiveAttendance() {
+      const url = classSelect.value ? `/api/attendance/live?class_id=${classSelect.value}` : "/api/attendance/live";
+      const resp = await fetch(url);
+      const data = await resp.json();
+      const rows = data.records || [];
+      if (rows.length === 0) {
+        liveBody.innerHTML = `<tr><td colspan="6" style="color:var(--muted);">No attendance logged yet today.</td></tr>`;
+        return;
+      }
+      liveBody.innerHTML = rows.map(r => {
+        const cls = r.status === "PRESENT" ? "b-present" : "b-late";
+        const idBadge = r.identity_type === "UNKNOWN" ? `<span class="badge b-unk">${r.display_usn} • TRACKED</span>` : r.display_usn;
+        return `
+          <tr>
+            <td>${idBadge}</td>
+            <td>${r.display_name}</td>
+            <td><span class="badge ${cls}">${r.status}</span>${r.shield_used ? " 🛡️" : ""}</td>
+            <td>${r.trust_score ?? "-"}</td>
+            <td>${r.current_streak ?? "-"}</td>
+            <td>${r.last_detected_at}</td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    async function loadUnknowns() {
+      const resp = await fetch("/api/unknown-students");
+      const data = await resp.json();
+      const rows = data.unknown_students || [];
+      unknownsBody.innerHTML = rows.length === 0
+        ? `<tr><td colspan="4" style="color:var(--muted);">No active UNK-XXXX profiles.</td></tr>`
+        : rows.map(u => `
+            <tr>
+              <td><span class="badge b-unk">${u.unknown_id}</span></td>
+              <td>${u.detection_count}</td>
+              <td>${u.attendance_count}</td>
+              <td>${u.last_seen}</td>
+            </tr>
+          `).join("");
+
+      const opts = rows.map(u => `<option value="${u.unknown_id}">${u.unknown_id} (${u.detection_count} hits)</option>`).join("");
+      enrollUnknownId.innerHTML = `<option value="">-- Auto-detect matching UNK profile --</option>` + opts;
+      tmUnknownSelect.innerHTML = `<option value="">Select UNK-XXXX</option>` + opts;
+    }
+
+    async function loadStudents() {
+      const resp = await fetch("/api/students");
+      const data = await resp.json();
+      const list = data.students || [];
+      studentsBody.innerHTML = list.length === 0
+        ? `<tr><td colspan="6" style="color:var(--muted);">No students enrolled yet.</td></tr>`
+        : list.map(s => `
+            <tr>
+              <td>${s.usn}</td>
+              <td>${s.full_name}</td>
+              <td>${s.embedding_count}</td>
+              <td>${s.trust_score}</td>
+              <td>${s.current_streak}</td>
+              <td>${s.available_shields}</td>
+            </tr>
+          `).join("");
+
+      tmStudentSelect.innerHTML = `<option value="">Select Enrolled Student</option>` +
+        list.map(s => `<option value="${s.student_id}">${s.usn} — ${s.full_name}</option>`).join("");
+    }
+
+    function refreshAllTables() {
+      loadLiveAttendance();
+      loadUnknowns();
+      loadStudents();
+    }
+
+    btnRefreshLive.onclick = loadLiveAttendance;
+    btnRefreshUnknowns.onclick = loadUnknowns;
+    btnRefreshStudents.onclick = loadStudents;
+    classSelect.onchange = loadLiveAttendance;
+
+    loadClasses();
+    refreshAllTables();
+  </script>
+</body>
+</html>

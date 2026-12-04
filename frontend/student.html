@@ -1,0 +1,594 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Proxate — Student Face-Scan Portal</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="/" class="brand">
+        <span class="brand-mark">P</span>
+        <span>
+          <span class="brand-title">Proxate</span>
+          <span class="brand-sub">Zero-Photo Biometric Attendance</span>
+        </span>
+      </a>
+      <nav class="nav-links">
+        <a href="/" class="nav-link">Live Classroom Scanner</a>
+        <a href="/teacher" class="nav-link">Teacher Dashboard</a>
+        <a href="/student" class="nav-link active">Student Portal</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="page-header">
+      <div>
+        <h1>Student Face-Scan Portal</h1>
+        <p class="sub">Sign in with your face in RAM to view Trust Score, Streak Armor &amp; attendance history — or self-claim your <code>UNK-XXXX</code> walk-in profile.</p>
+      </div>
+      <span class="badge b-privacy">Active Math Code Linked • Zero Photos Stored</span>
+    </div>
+
+    <div class="grid-2">
+      <!-- Left: Face Login & Fallback Lookup -->
+      <div class="stack">
+        <div class="card">
+          <div class="card-header">
+            <h3>Face-Scan Sign In</h3>
+            <span id="loginStatusBadge" class="badge b-unclear">Ready</span>
+          </div>
+
+          <div class="video-wrap">
+            <video id="video" autoplay playsinline muted></video>
+          </div>
+
+          <div id="loginAlertBanner" class="alert-banner" style="display:none;"></div>
+
+          <div class="controls">
+            <button id="btnStartCam" class="secondary" type="button">Enable Camera</button>
+            <button id="btnFaceLogin" type="button" disabled>Login with Face</button>
+            <button id="btnStopCam" class="secondary" type="button" disabled>Stop</button>
+          </div>
+
+          <div style="margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
+            <label for="usnLookup">USN Lookup Fallback (without camera)</label>
+            <div style="display:flex; gap:8px;">
+              <input id="usnLookup" placeholder="Enter USN (e.g. 1MS23CS001)" />
+              <button id="btnUsnLookup" class="secondary" type="button" style="white-space:nowrap;">Load Profile</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right: Self-Claim Form OR Student Dashboard -->
+      <div class="stack">
+        <!-- Empty Welcome Card -->
+        <div id="welcomeCard" class="card">
+          <h3>Welcome to Your Proxate Portal</h3>
+          <p class="muted" style="font-size:0.88rem;">
+            1. Click <strong>Enable Camera</strong> and then <strong>Login with Face</strong> (or enter your USN).<br/>
+            2. If you attended class earlier as an unregistered walk-in, your <code>UNK-XXXX</code> math code will be detected automatically so you can claim your profile and unlock all past attendance.
+          </p>
+        </div>
+
+        <!-- Self-Claim Profile Card -->
+        <div id="claimCard" class="card" style="display:none;">
+          <div class="card-header">
+            <h3>Claim Your Profile (<span id="claimUnknownBadge" class="badge b-unk">UNK-XXXX</span>)</h3>
+            <span class="badge b-privacy">Active Math Code Linked • Zero Photos Stored</span>
+          </div>
+          <p class="muted" style="font-size:0.84rem; margin-top:0;">
+            Your live face matched an unregistered walk-in profile. Complete your details below to convert all tracked attendance via Time-Machine linking.
+          </p>
+          <form id="claimForm">
+            <input type="hidden" id="claimUnknownId" />
+            <div class="form-grid">
+              <div>
+                <label for="claimName">Full Name *</label>
+                <input id="claimName" placeholder="e.g. Aarav Sharma" required />
+              </div>
+              <div>
+                <label for="claimUsn">USN *</label>
+                <input id="claimUsn" placeholder="e.g. 1MS23CS001" required />
+              </div>
+              <div>
+                <label for="claimContact">Telegram Chat ID / Phone</label>
+                <input id="claimContact" placeholder="e.g. @aarav or +91-98..." />
+              </div>
+              <div>
+                <label for="claimSection">Section (Optional)</label>
+                <input id="claimSection" placeholder="e.g. A" />
+              </div>
+            </div>
+            <div id="claimError" class="muted" style="color:#fca5a5; font-size:0.82rem; margin-bottom:8px;"></div>
+            <div class="controls">
+              <button type="submit" class="teal">Save Profile &amp; Link Attendance</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Student Dashboard Card -->
+        <div id="dashboardView" class="stack" style="display:none;">
+          <div id="dashFrozenBanner" class="alert-item alert-frozen" style="display:none;">
+            <span id="dashFrozenText">Trust Score has dropped below 60. Attendance frozen.</span>
+            <span class="badge b-frozen">ATTENDANCE FROZEN</span>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 id="dashName" style="font-size:1.2rem;">-</h3>
+                <div class="muted" style="font-size:0.84rem;">
+                  USN: <strong id="dashUsn">-</strong> • Section: <span id="dashSection">-</span> • Contact: <span id="dashContact">-</span>
+                </div>
+              </div>
+              <div style="text-align:right;">
+                <span class="badge b-privacy">Active Math Code Linked • Zero Photos Stored</span>
+              </div>
+            </div>
+
+            <div class="kpi-grid" style="margin-bottom:12px;">
+              <div class="kpi-card">
+                <div class="kpi-label">Attendance %</div>
+                <div class="kpi-value" id="dashAttPct">0%</div>
+                <div class="kpi-sub" id="dashAttSub">0 / 0 classes</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Trust Score</div>
+                <div class="kpi-value" id="dashTrust">100</div>
+                <div class="kpi-sub">Freeze threshold: 60</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Current Streak</div>
+                <div class="kpi-value" id="dashStreak">0</div>
+                <div class="kpi-sub" id="dashLongestStreak">Longest: 0</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Consistency Shields</div>
+                <div class="kpi-value" id="dashShields" style="color:var(--accent);">0</div>
+                <div class="kpi-sub">Earned every 10 on-time</div>
+              </div>
+            </div>
+
+            <!-- Trust Score Gauge -->
+            <div style="margin-bottom:14px;">
+              <div style="display:flex; justify-content:space-between; font-size:0.82rem; margin-bottom:4px;">
+                <span>Individual Trust Score (0–100)</span>
+                <strong id="trustGaugeLabel">100 / 100</strong>
+              </div>
+              <div class="meter-track">
+                <div id="trustGaugeFill" class="meter-fill" style="width:100%; background:var(--ok);"></div>
+              </div>
+            </div>
+
+            <!-- Streak Armor -->
+            <div style="margin-bottom:14px;">
+              <div style="display:flex; justify-content:space-between; font-size:0.82rem; margin-bottom:4px;">
+                <span>Streak Armor Progress (Next Consistency Shield)</span>
+                <strong id="streakArmorLabel">0 / 10</strong>
+              </div>
+              <div class="meter-track">
+                <div id="streakArmorFill" class="meter-fill" style="width:0%; background:linear-gradient(90deg, #0284c7, #14b8a6);"></div>
+              </div>
+              <div id="shieldsBadgeList" class="controls" style="margin-top:8px;"></div>
+            </div>
+
+            <!-- Edit Profile Inline -->
+            <details style="margin-top:10px;">
+              <summary style="cursor:pointer; font-size:0.84rem; color:var(--accent); font-weight:600;">Edit My Profile Details</summary>
+              <form id="editProfileForm" style="margin-top:10px;">
+                <div class="form-grid">
+                  <div>
+                    <label for="editName">Full Name</label>
+                    <input id="editName" required />
+                  </div>
+                  <div>
+                    <label for="editUsn">USN</label>
+                    <input id="editUsn" required />
+                  </div>
+                  <div>
+                    <label for="editContact">Telegram Chat ID / Phone</label>
+                    <input id="editContact" />
+                  </div>
+                  <div>
+                    <label for="editSection">Section</label>
+                    <input id="editSection" />
+                  </div>
+                </div>
+                <div style="display:flex; gap:10px; align-items:center;">
+                  <button type="submit" class="sm">Save Changes</button>
+                  <span id="editStatus" class="muted" style="font-size:0.8rem;"></span>
+                </div>
+              </form>
+            </details>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Class Attendance History</h3>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>Subject</th>
+                    <th>Status</th>
+                    <th>Confidence</th>
+                    <th>Notes</th>
+                  </tr>
+                </thead>
+                <tbody id="dashAttBody">
+                  <tr><td colspan="5" class="muted">No attendance records yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Trust Score History</h3>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Delta</th>
+                    <th>Score</th>
+                    <th>Reason</th>
+                    <th>Time</th>
+                  </tr>
+                </thead>
+                <tbody id="dashTrustBody">
+                  <tr><td colspan="4" class="muted">No trust score events yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <canvas id="captureCanvas" style="display:none;"></canvas>
+
+  <script>
+    const video = document.getElementById("video");
+    const captureCanvas = document.getElementById("captureCanvas");
+    const captureCtx = captureCanvas.getContext("2d");
+
+    const btnStartCam = document.getElementById("btnStartCam");
+    const btnFaceLogin = document.getElementById("btnFaceLogin");
+    const btnStopCam = document.getElementById("btnStopCam");
+    const loginStatusBadge = document.getElementById("loginStatusBadge");
+    const loginAlertBanner = document.getElementById("loginAlertBanner");
+    const usnLookup = document.getElementById("usnLookup");
+    const btnUsnLookup = document.getElementById("btnUsnLookup");
+
+    const welcomeCard = document.getElementById("welcomeCard");
+    const claimCard = document.getElementById("claimCard");
+    const claimUnknownBadge = document.getElementById("claimUnknownBadge");
+    const claimUnknownId = document.getElementById("claimUnknownId");
+    const claimForm = document.getElementById("claimForm");
+    const claimName = document.getElementById("claimName");
+    const claimUsn = document.getElementById("claimUsn");
+    const claimContact = document.getElementById("claimContact");
+    const claimSection = document.getElementById("claimSection");
+    const claimError = document.getElementById("claimError");
+
+    const dashboardView = document.getElementById("dashboardView");
+    const dashFrozenBanner = document.getElementById("dashFrozenBanner");
+    const dashFrozenText = document.getElementById("dashFrozenText");
+    const dashName = document.getElementById("dashName");
+    const dashUsn = document.getElementById("dashUsn");
+    const dashSection = document.getElementById("dashSection");
+    const dashContact = document.getElementById("dashContact");
+    const dashAttPct = document.getElementById("dashAttPct");
+    const dashAttSub = document.getElementById("dashAttSub");
+    const dashTrust = document.getElementById("dashTrust");
+    const dashStreak = document.getElementById("dashStreak");
+    const dashLongestStreak = document.getElementById("dashLongestStreak");
+    const dashShields = document.getElementById("dashShields");
+    const trustGaugeLabel = document.getElementById("trustGaugeLabel");
+    const trustGaugeFill = document.getElementById("trustGaugeFill");
+    const streakArmorLabel = document.getElementById("streakArmorLabel");
+    const streakArmorFill = document.getElementById("streakArmorFill");
+    const shieldsBadgeList = document.getElementById("shieldsBadgeList");
+    const dashAttBody = document.getElementById("dashAttBody");
+    const dashTrustBody = document.getElementById("dashTrustBody");
+
+    const editProfileForm = document.getElementById("editProfileForm");
+    const editName = document.getElementById("editName");
+    const editUsn = document.getElementById("editUsn");
+    const editContact = document.getElementById("editContact");
+    const editSection = document.getElementById("editSection");
+    const editStatus = document.getElementById("editStatus");
+
+    let stream = null;
+    let activeStudentId = null;
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function showLoginBanner(kind, text) {
+      if (!text) {
+        loginAlertBanner.style.display = "none";
+        loginAlertBanner.innerHTML = "";
+        return;
+      }
+      loginAlertBanner.style.display = "flex";
+      const cls = kind === "spoof" ? "alert-spoof" : "alert-unclear";
+      loginAlertBanner.innerHTML = `<div class="alert-item ${cls}"><span>${escapeHtml(text)}</span></div>`;
+    }
+
+    function grabFrameDataUrl() {
+      if (!video.videoWidth || !video.videoHeight) return null;
+      captureCanvas.width = video.videoWidth;
+      captureCanvas.height = video.videoHeight;
+      captureCtx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight);
+      return captureCanvas.toDataURL("image/jpeg", 0.9);
+    }
+
+    function renderProfileDashboard(profile) {
+      activeStudentId = profile.student_id;
+      welcomeCard.style.display = "none";
+      claimCard.style.display = "none";
+      dashboardView.style.display = "flex";
+
+      dashName.textContent = profile.name || profile.full_name || "-";
+      dashUsn.textContent = profile.usn || "-";
+      dashSection.textContent = profile.section || "-";
+      dashContact.textContent = profile.contact_info || "Not set";
+
+      editName.value = profile.name || profile.full_name || "";
+      editUsn.value = profile.usn || "";
+      editContact.value = profile.contact_info || "";
+      editSection.value = profile.section || "";
+      editStatus.textContent = "";
+
+      const stats = profile.attendance_stats || {};
+      const attended = (stats.present_count || 0) + (stats.late_count || 0) + (stats.excused_count || 0);
+      dashAttPct.textContent = `${profile.attendance_percentage ?? 0}%`;
+      dashAttSub.textContent = `${attended} / ${stats.total_classes ?? 0} classes`;
+
+      const score = Number(profile.trust_score ?? 100);
+      dashTrust.textContent = score;
+      dashTrust.style.color = score < 60 ? "var(--err)" : (score < 80 ? "var(--warn)" : "var(--ok)");
+      trustGaugeLabel.textContent = `${score} / 100`;
+      trustGaugeFill.style.width = `${Math.max(0, Math.min(100, score))}%`;
+      trustGaugeFill.style.background = score < 60 ? "var(--err)" : (score < 80 ? "var(--warn)" : "var(--ok)");
+
+      if (profile.trust_frozen || score < 60) {
+        dashFrozenBanner.style.display = "flex";
+        dashFrozenText.textContent = `${profile.name || profile.full_name}, your Trust Score (${score}) has dropped below 60. Attendance is frozen.`;
+      } else {
+        dashFrozenBanner.style.display = "none";
+      }
+
+      const streak = Number(profile.current_streak ?? 0);
+      const target = Number(profile.streak_target ?? 10);
+      const progress = streak === 0 ? 0 : (streak % target === 0 ? target : streak % target);
+      dashStreak.textContent = streak;
+      dashLongestStreak.textContent = `Longest: ${profile.longest_streak ?? 0}`;
+      dashShields.textContent = profile.available_shields ?? 0;
+      streakArmorLabel.textContent = `${progress} / ${target}`;
+      streakArmorFill.style.width = `${Math.round((progress / target) * 100)}%`;
+
+      const shields = profile.shields || [];
+      const avail = shields.filter(s => s.status === "AVAILABLE");
+      shieldsBadgeList.innerHTML = avail.length === 0
+        ? `<span class="badge b-unclear">No active shields yet — reach ${target} on-time classes to earn one</span>`
+        : avail.map(s => `<span class="badge b-shield">🛡️ Consistency Shield #${s.id} (Streak ${s.earned_from_streak})</span>`).join("");
+
+      const attRows = profile.attendance_history || [];
+      dashAttBody.innerHTML = attRows.length === 0
+        ? `<tr><td colspan="5" class="muted">No attendance records yet.</td></tr>`
+        : attRows.map(a => {
+            const cls = a.status === "PRESENT" ? "b-present" : (a.status === "LATE" ? "b-late" : "b-frozen");
+            return `
+              <tr>
+                <td>${escapeHtml(a.class_date)}</td>
+                <td>${escapeHtml(a.subject_name)}</td>
+                <td><span class="badge ${cls}">${escapeHtml(a.status)}</span>${a.shield_used ? " 🛡️" : ""}</td>
+                <td>${a.confidence != null ? `${Math.round(a.confidence * 100)}%` : "-"}</td>
+                <td>${escapeHtml(a.notes || "-")}</td>
+              </tr>
+            `;
+          }).join("");
+
+      const tRows = profile.trust_history || [];
+      dashTrustBody.innerHTML = tRows.length === 0
+        ? `<tr><td colspan="4" class="muted">No trust score history yet.</td></tr>`
+        : tRows.map(t => {
+            const deltaBadge = t.delta >= 0
+              ? `<span class="badge b-present">+${t.delta}</span>`
+              : `<span class="badge b-frozen">${t.delta}</span>`;
+            return `
+              <tr>
+                <td>${deltaBadge}</td>
+                <td>${t.previous_score} → <strong>${t.new_score}</strong></td>
+                <td>${escapeHtml(t.reason)}</td>
+                <td>${escapeHtml(t.created_at)}</td>
+              </tr>
+            `;
+          }).join("");
+    }
+
+    function openClaimForm(unknownId) {
+      welcomeCard.style.display = "none";
+      dashboardView.style.display = "none";
+      claimCard.style.display = "block";
+      claimUnknownId.value = unknownId;
+      claimUnknownBadge.textContent = unknownId;
+      claimError.textContent = "";
+      claimName.focus();
+    }
+
+    btnStartCam.onclick = async () => {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: false
+        });
+        video.srcObject = stream;
+        btnStartCam.disabled = true;
+        btnFaceLogin.disabled = false;
+        btnStopCam.disabled = false;
+        loginStatusBadge.textContent = "Camera Ready";
+        loginStatusBadge.className = "badge b-unk";
+        showLoginBanner(null, null);
+      } catch (err) {
+        showLoginBanner("unclear", `Camera error: ${err.message}`);
+      }
+    };
+
+    btnStopCam.onclick = () => {
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+      video.srcObject = null;
+      btnStartCam.disabled = false;
+      btnFaceLogin.disabled = true;
+      btnStopCam.disabled = true;
+      loginStatusBadge.textContent = "Stopped";
+      loginStatusBadge.className = "badge b-unclear";
+    };
+
+    btnFaceLogin.onclick = async () => {
+      btnFaceLogin.disabled = true;
+      loginStatusBadge.textContent = "Scanning Liveness...";
+      loginStatusBadge.className = "badge b-shield";
+      showLoginBanner(null, null);
+
+      try {
+        const frames = [];
+        for (let i = 0; i < 3; i++) {
+          const f = grabFrameDataUrl();
+          if (f) frames.push(f);
+          if (i < 2) await new Promise(r => setTimeout(r, 180));
+        }
+        if (frames.length === 0) {
+          showLoginBanner("unclear", "Could not capture webcam frame.");
+          return;
+        }
+
+        const resp = await fetch("/api/student/face-login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ images: frames })
+        });
+        const data = await resp.json();
+
+        if (resp.status === 403 || data.status === "SPOOF_BLOCKED") {
+          loginStatusBadge.textContent = "PROXY BLOCKED";
+          loginStatusBadge.className = "badge b-spoof";
+          showLoginBanner("spoof", `PROXY BLOCKED (${data.spoof_reason || "spoof_detected"}) — Live student required.`);
+          return;
+        }
+        if (!resp.ok) {
+          loginStatusBadge.textContent = "Scan Failed";
+          loginStatusBadge.className = "badge b-unclear";
+          showLoginBanner("unclear", data.error || "Face login failed — look directly at the camera.");
+          return;
+        }
+
+        if (data.status === "REGISTERED") {
+          loginStatusBadge.textContent = `Signed In: ${data.usn}`;
+          loginStatusBadge.className = "badge b-present";
+          renderProfileDashboard(data.profile || data);
+        } else if (data.status === "UNCLAIMED_UNKNOWN") {
+          loginStatusBadge.textContent = `Matched ${data.unknown_id}`;
+          loginStatusBadge.className = "badge b-unk";
+          openClaimForm(data.unknown_id);
+        }
+      } catch (err) {
+        showLoginBanner("unclear", `Network error: ${err.message}`);
+      } finally {
+        btnFaceLogin.disabled = !stream;
+      }
+    };
+
+    btnUsnLookup.onclick = async () => {
+      const usn = usnLookup.value.trim().toUpperCase();
+      if (!usn) return;
+      showLoginBanner(null, null);
+      const resp = await fetch(`/api/students/${encodeURIComponent(usn)}/profile`);
+      const data = await resp.json();
+      if (!resp.ok) {
+        showLoginBanner("unclear", data.error || `No student found for USN '${usn}'.`);
+        return;
+      }
+      loginStatusBadge.textContent = `Loaded: ${data.usn}`;
+      loginStatusBadge.className = "badge b-present";
+      renderProfileDashboard(data);
+    };
+
+    claimForm.onsubmit = async (e) => {
+      e.preventDefault();
+      claimError.textContent = "";
+      const payload = {
+        unknown_id: claimUnknownId.value,
+        name: claimName.value.trim(),
+        usn: claimUsn.value.trim().toUpperCase(),
+        contact_info: claimContact.value.trim(),
+        section: claimSection.value.trim()
+      };
+      if (!payload.name || !payload.usn) {
+        claimError.textContent = "Full Name and USN are required.";
+        return;
+      }
+
+      const resp = await fetch("/api/students/link-unknown", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        claimError.textContent = data.error || "Could not link profile.";
+        return;
+      }
+      loginStatusBadge.textContent = `Claimed & Linked: ${data.usn}`;
+      loginStatusBadge.className = "badge b-present";
+      if (data.profile) {
+        renderProfileDashboard(data.profile);
+      }
+    };
+
+    editProfileForm.onsubmit = async (e) => {
+      e.preventDefault();
+      if (!activeStudentId) return;
+      editStatus.textContent = "Saving...";
+      const resp = await fetch(`/api/students/${encodeURIComponent(activeStudentId)}/profile`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: editName.value.trim(),
+          usn: editUsn.value.trim().toUpperCase(),
+          contact_info: editContact.value.trim(),
+          section: editSection.value.trim()
+        })
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        editStatus.textContent = data.error || "Update failed.";
+        editStatus.style.color = "#fca5a5";
+        return;
+      }
+      renderProfileDashboard(data);
+      editStatus.textContent = "Profile updated.";
+      editStatus.style.color = "#4ade80";
+    };
+  </script>
+</body>
+</html>
