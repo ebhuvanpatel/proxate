@@ -8,3 +8,5 @@ build/
 *.db
 *.db-shm
 *.db-wal
+backend/face_recognition/weights/*.onnx
+

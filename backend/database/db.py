@@ -28,8 +28,56 @@ def get_db_connection(db_path: Optional[Path | str] = None) -> sqlite3.Connectio
     return conn
 
 
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    """Return the set of column names present on `table_name`."""
+    rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    return {row["name"] for row in rows}
+
+
+def _apply_migrations(conn: sqlite3.Connection) -> None:
+    """Apply idempotent schema migrations up to `config.SCHEMA_VERSION`."""
+    applied = {
+        row["version"]
+        for row in conn.execute("SELECT version FROM schema_migrations").fetchall()
+    }
+
+    if 1 not in applied:
+        conn.execute(
+            "INSERT INTO schema_migrations (version, description) VALUES (?, ?)",
+            (1, "Initial Proxate v1 schema (13 tables)"),
+        )
+
+    # Always verify v2 columns exist (self-healing if schema_migrations v2 was recorded early)
+    student_cols = _table_columns(conn, "students")
+    if "email" not in student_cols:
+        conn.execute("ALTER TABLE students ADD COLUMN email TEXT")
+    if "section" not in student_cols:
+        conn.execute("ALTER TABLE students ADD COLUMN section TEXT")
+
+    embedding_cols = _table_columns(conn, "face_embeddings")
+    if "is_golden_sample" not in embedding_cols:
+        conn.execute(
+            "ALTER TABLE face_embeddings ADD COLUMN is_golden_sample INTEGER NOT NULL DEFAULT 0 CHECK (is_golden_sample IN (0, 1))"
+        )
+        conn.execute(
+            "UPDATE face_embeddings SET is_golden_sample = 1 WHERE sample_type = 'GOLDEN'"
+        )
+
+    v2_desc = "Add students.email, students.section, and face_embeddings.is_golden_sample"
+    if 2 not in applied:
+        conn.execute(
+            "INSERT INTO schema_migrations (version, description) VALUES (?, ?)",
+            (2, v2_desc),
+        )
+    else:
+        conn.execute(
+            "UPDATE schema_migrations SET description = ? WHERE version = 2",
+            (v2_desc,),
+        )
+
+
 def init_db(db_path: Optional[Path | str] = None) -> None:
-    """Initialize the database schema, record migration v1, and seed admin account."""
+    """Initialize the database schema, apply migrations, and seed admin account."""
     schema_sql = Path(config.SCHEMA_PATH).read_text(encoding="utf-8")
 
     conn = get_db_connection(db_path)
@@ -39,16 +87,7 @@ def init_db(db_path: Optional[Path | str] = None) -> None:
         conn.execute("PRAGMA foreign_keys = ON;")
 
         with conn:
-            existing_migration = conn.execute(
-                "SELECT version FROM schema_migrations WHERE version = ?",
-                (config.SCHEMA_VERSION,),
-            ).fetchone()
-
-            if existing_migration is None:
-                conn.execute(
-                    "INSERT INTO schema_migrations (version, description) VALUES (?, ?)",
-                    (config.SCHEMA_VERSION, "Initial Proxate v1 schema (13 tables)"),
-                )
+            _apply_migrations(conn)
 
             existing_admin = conn.execute(
                 "SELECT id FROM teacher_accounts WHERE username = ?",

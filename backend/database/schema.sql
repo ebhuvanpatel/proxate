@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS students (
     student_id TEXT PRIMARY KEY,
     usn TEXT NOT NULL UNIQUE,
     full_name TEXT NOT NULL,
+    email TEXT,
+    section TEXT,
     telegram_chat_id TEXT,
     phone TEXT,
     original_unknown_id TEXT REFERENCES unknown_students(unknown_id) ON DELETE SET NULL,
@@ -41,13 +43,14 @@ CREATE TABLE IF NOT EXISTS students (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
--- 5. Encrypted 512-D biometric face embeddings (Fernet ciphertext BLOB)
+-- 5. Encrypted biometric face embeddings (ciphertext BLOB)
 CREATE TABLE IF NOT EXISTS face_embeddings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     identity_type TEXT NOT NULL CHECK (identity_type IN ('UNKNOWN', 'STUDENT')),
     identity_id TEXT NOT NULL,
     encrypted_embedding BLOB NOT NULL,
     sample_type TEXT NOT NULL CHECK (sample_type IN ('INITIAL', 'GOLDEN')),
+    is_golden_sample INTEGER NOT NULL DEFAULT 0 CHECK (is_golden_sample IN (0, 1)),
     confidence_score REAL NOT NULL CHECK (confidence_score >= 0.0 AND confidence_score <= 1.0),
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );

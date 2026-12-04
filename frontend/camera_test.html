@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Proxate — Phase 2 Webcam &amp; Face Pipeline Test</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    h1 { margin: 0 0 6px; font-size: 1.4rem; }
+    .sub { color: var(--muted); font-size: 0.9rem; margin-bottom: 18px; }
+    .grid {
+      display: grid;
+      grid-template-columns: minmax(340px, 680px) 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+    @media (max-width: 980px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .video-wrap {
+      position: relative;
+      width: 100%;
+      background: #020617;
+      border-radius: 8px;
+      overflow: hidden;
+      aspect-ratio: 4 / 3;
+    }
+    video, canvas.overlay {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+    canvas.overlay { pointer-events: none; }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    button {
+      background: #0284c7;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 0.88rem;
+    }
+    button:hover { opacity: 0.92; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.secondary { background: #334155; }
+    button.active { background: #16a34a; }
+    button.warn { background: #d97706; }
+    .stats {
+      margin-top: 10px;
+      font-size: 0.85rem;
+      color: var(--muted);
+      display: flex;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .form-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    label {
+      display: block;
+      font-size: 0.8rem;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    input {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--text);
+      font-size: 0.9rem;
+    }
+    .thumbs {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin: 10px 0;
+      min-height: 60px;
+    }
+    .thumbs img {
+      width: 72px;
+      height: 54px;
+      object-fit: cover;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+    }
+    .log {
+      margin-top: 12px;
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.78rem;
+      max-height: 200px;
+      overflow: auto;
+      white-space: pre-wrap;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.83rem;
+      margin-top: 8px;
+    }
+    th, td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    th { color: var(--muted); font-weight: 600; }
+  </style>
+</head>
+<body>
+  <h1>Proxate — Phase 2 Live Webcam &amp; Face Recognition Test</h1>
+  <div class="sub">In-memory YuNet + SFace pipeline (zero face images written to disk; encrypted 128-D embeddings in SQLite).</div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="video-wrap">
+        <video id="video" autoplay playsinline muted></video>
+        <canvas id="overlay" class="overlay"></canvas>
+      </div>
+      <div class="controls">
+        <button id="btnStartCam">Start Webcam</button>
+        <button id="btnStopCam" class="secondary" disabled>Stop Webcam</button>
+        <button id="btnToggleDetect" class="secondary" disabled>Live Detect: OFF</button>
+        <button id="btnToggleRecognize" class="secondary" disabled>Live Recognize: OFF</button>
+      </div>
+      <div class="stats">
+        <span id="statMode">Mode: Idle</span>
+        <span id="statFaces">Faces: 0</span>
+        <span id="statLatency">Latency: - ms</span>
+        <span id="statQuality">Quality: -</span>
+      </div>
+      <div class="log" id="logBox">Ready. Click "Start Webcam" to begin.</div>
+    </div>
+
+    <div style="display:flex; flex-direction:column; gap:16px;">
+      <div class="card">
+        <h3 style="margin:0 0 10px;">Enroll Student (1–5 Webcam Frames)</h3>
+        <div class="form-grid">
+          <div>
+            <label for="usn">USN *</label>
+            <input id="usn" placeholder="e.g. 1MS23CS001" />
+          </div>
+          <div>
+            <label for="fullName">Full Name *</label>
+            <input id="fullName" placeholder="e.g. Aarav Sharma" />
+          </div>
+          <div>
+            <label for="email">Email</label>
+            <input id="email" placeholder="aarav@example.edu" />
+          </div>
+          <div>
+            <label for="section">Section</label>
+            <input id="section" placeholder="e.g. A" />
+          </div>
+        </div>
+        <div class="controls">
+          <button id="btnCaptureFrame" class="warn" disabled>Capture Frame (0/5)</button>
+          <button id="btnClearFrames" class="secondary">Clear</button>
+          <button id="btnEnroll" disabled>Enroll Student</button>
+        </div>
+        <div class="thumbs" id="thumbs"></div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <h3 style="margin:0;">Enrolled Students</h3>
+          <button id="btnRefreshStudents" class="secondary">Refresh</button>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>USN</th>
+              <th>Name</th>
+              <th>Section</th>
+              <th>Embeddings</th>
+              <th>Trust</th>
+            </tr>
+          </thead>
+          <tbody id="studentsBody">
+            <tr><td colspan="6" style="color:var(--muted);">Loading...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <canvas id="captureCanvas" style="display:none;"></canvas>
+
+  <script>
+    const video = document.getElementById("video");
+    const overlay = document.getElementById("overlay");
+    const overlayCtx = overlay.getContext("2d");
+    const captureCanvas = document.getElementById("captureCanvas");
+    const captureCtx = captureCanvas.getContext("2d");
+
+    const btnStartCam = document.getElementById("btnStartCam");
+    const btnStopCam = document.getElementById("btnStopCam");
+    const btnToggleDetect = document.getElementById("btnToggleDetect");
+    const btnToggleRecognize = document.getElementById("btnToggleRecognize");
+    const btnCaptureFrame = document.getElementById("btnCaptureFrame");
+    const btnClearFrames = document.getElementById("btnClearFrames");
+    const btnEnroll = document.getElementById("btnEnroll");
+    const btnRefreshStudents = document.getElementById("btnRefreshStudents");
+
+    const statMode = document.getElementById("statMode");
+    const statFaces = document.getElementById("statFaces");
+    const statLatency = document.getElementById("statLatency");
+    const statQuality = document.getElementById("statQuality");
+    const logBox = document.getElementById("logBox");
+    const thumbs = document.getElementById("thumbs");
+    const studentsBody = document.getElementById("studentsBody");
+
+    let stream = null;
+    let activeMode = null; // null | "detect" | "recognize"
+    let loopRunning = false;
+    let capturedFrames = [];
+
+    function log(msg) {
+      const ts = new Date().toLocaleTimeString();
+      logBox.textContent = `[${ts}] ${msg}\n` + logBox.textContent.slice(0, 3000);
+    }
+
+    function grabFrameDataUrl() {
+      if (!video.videoWidth || !video.videoHeight) return null;
+      captureCanvas.width = video.videoWidth;
+      captureCanvas.height = video.videoHeight;
+      captureCtx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight);
+      return captureCanvas.toDataURL("image/jpeg", 0.9);
+    }
+
+    function clearOverlay() {
+      if (video.videoWidth && video.videoHeight) {
+        overlay.width = video.videoWidth;
+        overlay.height = video.videoHeight;
+      }
+      overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
+    }
+
+    function drawBoxes(items, mode) {
+      clearOverlay();
+      for (const item of items) {
+        const [x, y, w, h] = item.bbox;
+        let color = "#22c55e";
+        let label = "";
+
+        if (mode === "detect") {
+          const flags = item.quality?.flags || [];
+          color = flags.length === 0 ? "#22c55e" : "#f59e0b";
+          label = `Conf ${(item.confidence * 100).toFixed(0)}%` + (flags.length ? ` [${flags.join(", ")}]` : " [OK]");
+        } else {
+          if (item.match_status === "HIGH_CONFIDENCE" || item.match_status === "MATCHED") {
+            color = "#22c55e";
+            label = `${item.usn} | ${item.name} (${(item.confidence * 100).toFixed(1)}%)`;
+          } else if (item.match_status === "UNCERTAIN") {
+            color = "#f59e0b";
+            label = `UNCERTAIN: ${item.usn} (${(item.confidence * 100).toFixed(1)}%)`;
+          } else {
+            color = "#ef4444";
+            label = `UNKNOWN (${(item.confidence * 100).toFixed(1)}%)`;
+          }
+        }
+
+        overlayCtx.strokeStyle = color;
+        overlayCtx.lineWidth = 3;
+        overlayCtx.strokeRect(x, y, w, h);
+
+        overlayCtx.font = "bold 14px system-ui, sans-serif";
+        const textW = overlayCtx.measureText(label).width;
+        const labelY = Math.max(22, y - 6);
+        overlayCtx.fillStyle = "rgba(15, 23, 42, 0.85)";
+        overlayCtx.fillRect(x, labelY - 16, textW + 10, 22);
+        overlayCtx.fillStyle = color;
+        overlayCtx.fillText(label, x + 5, labelY);
+
+        if (item.landmarks) {
+          overlayCtx.fillStyle = "#38bdf8";
+          for (const pt of Object.values(item.landmarks)) {
+            overlayCtx.beginPath();
+            overlayCtx.arc(pt[0], pt[1], 3, 0, Math.PI * 2);
+            overlayCtx.fill();
+          }
+        }
+      }
+    }
+
+    async function runLoop() {
+      if (loopRunning) return;
+      loopRunning = true;
+
+      while (activeMode && stream) {
+        const img = grabFrameDataUrl();
+        if (!img) {
+          await new Promise(r => setTimeout(r, 150));
+          continue;
+        }
+
+        const endpoint = activeMode === "detect" ? "/api/face/detect" : "/api/face/recognize-preview";
+        try {
+          const resp = await fetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ image: img })
+          });
+          const data = await resp.json();
+          if (!resp.ok) {
+            log(`Error (${endpoint}): ${data.error || resp.status}`);
+          } else {
+            const items = activeMode === "detect" ? data.faces : data.matches;
+            drawBoxes(items || [], activeMode);
+            statFaces.textContent = `Faces: ${data.face_count}`;
+            statLatency.textContent = `Latency: ${data.latency_ms} ms`;
+            if (activeMode === "detect") {
+              statQuality.textContent = `Flags: ${data.quality_flags.length ? data.quality_flags.join(", ") : "OK"}`;
+            } else {
+              const summary = (data.matches || []).map(m => `${m.name} (${m.match_status})`).join("; ") || "None";
+              statQuality.textContent = `Matches: ${summary}`;
+            }
+          }
+        } catch (err) {
+          log(`Network error: ${err.message}`);
+        }
+
+        await new Promise(r => setTimeout(r, 220));
+      }
+
+      loopRunning = false;
+      clearOverlay();
+    }
+
+    function setMode(mode) {
+      activeMode = activeMode === mode ? null : mode;
+      btnToggleDetect.classList.toggle("active", activeMode === "detect");
+      btnToggleDetect.textContent = `Live Detect: ${activeMode === "detect" ? "ON" : "OFF"}`;
+      btnToggleRecognize.classList.toggle("active", activeMode === "recognize");
+      btnToggleRecognize.textContent = `Live Recognize: ${activeMode === "recognize" ? "ON" : "OFF"}`;
+      statMode.textContent = `Mode: ${activeMode ? activeMode.toUpperCase() : "Idle"}`;
+      if (activeMode) runLoop();
+    }
+
+    btnStartCam.onclick = async () => {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false });
+        video.srcObject = stream;
+        btnStartCam.disabled = true;
+        btnStopCam.disabled = false;
+        btnToggleDetect.disabled = false;
+        btnToggleRecognize.disabled = false;
+        btnCaptureFrame.disabled = false;
+        log("Webcam started.");
+      } catch (err) {
+        log(`Camera error: ${err.message}`);
+      }
+    };
+
+    btnStopCam.onclick = () => {
+      activeMode = null;
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+      video.srcObject = null;
+      btnStartCam.disabled = false;
+      btnStopCam.disabled = true;
+      btnToggleDetect.disabled = true;
+      btnToggleRecognize.disabled = true;
+      btnCaptureFrame.disabled = true;
+      btnToggleDetect.classList.remove("active");
+      btnToggleRecognize.classList.remove("active");
+      btnToggleDetect.textContent = "Live Detect: OFF";
+      btnToggleRecognize.textContent = "Live Recognize: OFF";
+      statMode.textContent = "Mode: Idle";
+      clearOverlay();
+      log("Webcam stopped.");
+    };
+
+    btnToggleDetect.onclick = () => setMode("detect");
+    btnToggleRecognize.onclick = () => setMode("recognize");
+
+    function renderThumbs() {
+      thumbs.innerHTML = "";
+      capturedFrames.forEach((src) => {
+        const img = document.createElement("img");
+        img.src = src;
+        thumbs.appendChild(img);
+      });
+      btnCaptureFrame.textContent = `Capture Frame (${capturedFrames.length}/5)`;
+      btnCaptureFrame.disabled = !stream || capturedFrames.length >= 5;
+      btnEnroll.disabled = capturedFrames.length === 0;
+    }
+
+    btnCaptureFrame.onclick = () => {
+      if (capturedFrames.length >= 5) return;
+      const frameUrl = grabFrameDataUrl();
+      if (!frameUrl) return;
+      capturedFrames.push(frameUrl);
+      renderThumbs();
+      log(`Captured enrollment frame ${capturedFrames.length}/5.`);
+    };
+
+    btnClearFrames.onclick = () => {
+      capturedFrames = [];
+      renderThumbs();
+    };
+
+    btnEnroll.onclick = async () => {
+      const payload = {
+        usn: document.getElementById("usn").value.trim(),
+        name: document.getElementById("fullName").value.trim(),
+        email: document.getElementById("email").value.trim(),
+        section: document.getElementById("section").value.trim(),
+        images: capturedFrames
+      };
+      btnEnroll.disabled = true;
+      try {
+        const resp = await fetch("/api/students/enroll", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          log(`Enroll failed: ${data.error || resp.status}`);
+        } else {
+          log(`Enrolled ${data.student.usn} (${data.student.student_id}) with ${data.embeddings_stored} embeddings.`);
+          capturedFrames = [];
+          renderThumbs();
+          loadStudents();
+        }
+      } catch (err) {
+        log(`Enroll network error: ${err.message}`);
+      } finally {
+        btnEnroll.disabled = capturedFrames.length === 0;
+      }
+    };
+
+    async function loadStudents() {
+      try {
+        const resp = await fetch("/api/students");
+        const data = await resp.json();
+        const list = data.students || [];
+        if (list.length === 0) {
+          studentsBody.innerHTML = `<tr><td colspan="6" style="color:var(--muted);">No students enrolled yet.</td></tr>`;
+          return;
+        }
+        studentsBody.innerHTML = list.map(s => `
+          <tr>
+            <td>${s.student_id}</td>
+            <td>${s.usn}</td>
+            <td>${s.full_name}</td>
+            <td>${s.section || "-"}</td>
+            <td>${s.embedding_count}</td>
+            <td>${s.trust_score}</td>
+          </tr>
+        `).join("");
+      } catch (err) {
+        studentsBody.innerHTML = `<tr><td colspan="6" style="color:var(--err);">Failed to load: ${err.message}</td></tr>`;
+      }
+    }
+
+    btnRefreshStudents.onclick = loadStudents;
+    loadStudents();
+  </script>
+</body>
+</html>
