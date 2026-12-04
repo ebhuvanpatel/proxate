@@ -5,3 +5,6 @@ __pycache__/
 .vscode/
 dist/
 build/
+*.db
+*.db-shm
+*.db-wal
