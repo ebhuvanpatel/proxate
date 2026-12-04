@@ -156,7 +156,36 @@
     }
     .b-present { background: rgba(34,197,94,0.18); color: #4ade80; }
     .b-late { background: rgba(245,158,11,0.18); color: #fbbf24; }
-    .b-unk { background: rgba(56,189,248,0.18); color: #38bdf8; }
+    .b-unk { background: rgba(20,184,166,0.18); color: #2dd4bf; border: 1px solid rgba(20,184,166,0.45); }
+    .b-unclear { background: rgba(148,163,184,0.18); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.4); }
+    .b-spoof { background: rgba(239,68,68,0.22); color: #fca5a5; border: 1px solid rgba(239,68,68,0.5); }
+    .alert-banner {
+      margin-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .alert-item {
+      padding: 9px 12px;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .alert-spoof {
+      background: rgba(239, 68, 68, 0.2);
+      border: 1px solid #ef4444;
+      color: #fecaca;
+    }
+    .alert-unclear {
+      background: rgba(148, 163, 184, 0.14);
+      border: 1px solid rgba(148, 163, 184, 0.45);
+      color: #e2e8f0;
+      font-weight: 600;
+    }
   </style>
 </head>
 <body>
@@ -182,6 +211,8 @@
           <video id="video" autoplay playsinline muted></video>
           <canvas id="overlay" class="overlay"></canvas>
         </div>
+
+        <div id="alertBanner" class="alert-banner" style="display:none;"></div>
 
         <div class="controls">
           <button id="btnStartCam">Start Unified Auto-Scan</button>
@@ -337,6 +368,7 @@
     const statClass = document.getElementById("statClass");
     const statFaces = document.getElementById("statFaces");
     const statLatency = document.getElementById("statLatency");
+    const alertBanner = document.getElementById("alertBanner");
     const logBox = document.getElementById("logBox");
     const thumbs = document.getElementById("thumbs");
 
@@ -369,41 +401,88 @@
       overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
     }
 
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function renderAlertBanner(alerts) {
+      if (!alerts || alerts.length === 0) {
+        alertBanner.style.display = "none";
+        alertBanner.innerHTML = "";
+        return;
+      }
+      alertBanner.style.display = "flex";
+      alertBanner.innerHTML = alerts.map(a => {
+        if (a.kind === "spoof") {
+          return `<div class="alert-item alert-spoof"><span>PROXY BLOCKED (${escapeHtml(a.reason)})${a.matched ? ` — Student: ${escapeHtml(a.matched)}` : ""}</span><span class="badge b-spoof">SPOOF ALERT</span></div>`;
+        }
+        return `<div class="alert-item alert-unclear"><span>FACE UNCLEAR — LOOK AT CAMERA</span><span class="badge b-unclear">QUALITY CHECK</span></div>`;
+      }).join("");
+    }
+
     function drawScanResults(detections) {
       clearOverlay();
+      const bannerAlerts = [];
+      let hasUnclear = false;
+
       for (const item of detections) {
         const [x, y, w, h] = item.bbox;
         let color = "#22c55e";
         let label = "";
+        let dashed = false;
 
-        if (item.identity_type === "STUDENT") {
+        const action = item.action || item.attendance_action;
+
+        if (action === "PROXY_SPOOF_BLOCKED" || item.identity_type === "SPOOF_BLOCKED" || item.spoof_blocked) {
+          color = "#ef4444";
+          const reason = item.spoof_reason || item.liveness?.spoof_reason || "spoof";
+          const matched = item.matched_student || item.usn || "";
+          label = `PROXY BLOCKED (${reason})`;
+          bannerAlerts.push({ kind: "spoof", reason, matched });
+        } else if (item.identity_type === "UNKNOWN") {
+          color = "#14b8a6";
+          const unkId = item.unknown_id || "UNK-XXXX";
+          label = `${unkId} • TRACKED`;
+        } else if (item.identity_type === "STUDENT") {
           color = "#22c55e";
           label = `${item.usn} | ${item.name} (${item.attendance_status}, T:${item.trust_score}, S:${item.current_streak})`;
-        } else if (item.identity_type === "UNKNOWN") {
+        } else if (action === "VERIFYING_LIVENESS" || item.identity_type === "VERIFYING_LIVENESS") {
           color = "#38bdf8";
-          label = `${item.unknown_id} (${item.attendance_status || "AUTO-ID"})`;
-        } else if (item.identity_type === "SPOOF_BLOCKED" || item.spoof_blocked) {
-          color = "#ef4444";
-          label = "PROXY BLOCKED";
+          dashed = true;
+          label = `VERIFYING LIVENESS (${item.liveness_frames || 0}/${item.liveness_required_frames || 3})`;
+        } else if (action === "SKIPPED_UNCLEAR" || item.identity_type === "SKIPPED_UNCLEAR") {
+          color = "#94a3b8";
+          dashed = true;
+          label = "FACE UNCLEAR — LOOK AT CAMERA";
+          hasUnclear = true;
         } else {
-          // Silent filtering for SKIPPED_UNCLEAR and VERIFYING_SILENT
+          // Silent filtering for VERIFYING_SILENT
           continue;
         }
 
+        overlayCtx.save();
         overlayCtx.strokeStyle = color;
         overlayCtx.lineWidth = 3;
+        if (dashed) {
+          overlayCtx.setLineDash([6, 4]);
+        }
         overlayCtx.strokeRect(x, y, w, h);
+        overlayCtx.restore();
 
         overlayCtx.font = "bold 13px system-ui, sans-serif";
         const textW = overlayCtx.measureText(label).width;
         const labelY = Math.max(22, y - 6);
-        overlayCtx.fillStyle = "rgba(15, 23, 42, 0.88)";
+        overlayCtx.fillStyle = "rgba(15, 23, 42, 0.90)";
         overlayCtx.fillRect(x, labelY - 16, textW + 10, 22);
         overlayCtx.fillStyle = color;
         overlayCtx.fillText(label, x + 5, labelY);
 
         if (item.landmarks) {
-          overlayCtx.fillStyle = "#38bdf8";
+          overlayCtx.fillStyle = color;
           for (const pt of Object.values(item.landmarks)) {
             overlayCtx.beginPath();
             overlayCtx.arc(pt[0], pt[1], 3, 0, Math.PI * 2);
@@ -411,6 +490,11 @@
           }
         }
       }
+
+      if (hasUnclear) {
+        bannerAlerts.push({ kind: "unclear" });
+      }
+      renderAlertBanner(bannerAlerts);
     }
 
     async function unifiedScanLoop() {
@@ -443,11 +527,13 @@
             statLatency.textContent = `Latency: ${data.latency_ms} ms`;
 
             for (const d of (data.detections || [])) {
-              if (d.attendance_action === "MARKED_NEW" || d.attendance_action === "MARKED_NEW_UNKNOWN") {
-                log(`Marked ${d.attendance_status}: ${d.usn || d.unknown_id} (${d.name})`);
+              const dAction = d.action || d.attendance_action;
+              if (dAction === "PROXY_SPOOF_BLOCKED") {
+                const reason = d.spoof_reason || d.liveness?.spoof_reason || "spoof";
+                log(`PROXY BLOCKED (${reason})${d.matched_student || d.usn ? ` — ${d.matched_student || d.usn} Trust=${d.trust_score}` : ""}`);
                 refreshAllTables();
-              } else if (d.attendance_action === "PROXY_SPOOF_BLOCKED") {
-                log(`PROXY BLOCKED (${d.liveness?.spoof_reason || "spoof"})${d.usn ? ` — ${d.usn} Trust=${d.trust_score}` : ""}`);
+              } else if (dAction === "MARKED_NEW" || dAction === "MARKED_NEW_UNKNOWN") {
+                log(`Marked ${d.attendance_status}: ${d.usn || d.unknown_id} (${d.name})`);
                 refreshAllTables();
               } else if (d.golden_sample_updated) {
                 log(`Golden sample updated for ${d.usn}.`);
@@ -495,6 +581,7 @@
       btnCaptureFrame.disabled = true;
       statMode.textContent = "Status: Idle";
       clearOverlay();
+      renderAlertBanner([]);
       log("Webcam stopped.");
     };
 
@@ -611,7 +698,7 @@
       }
       liveBody.innerHTML = rows.map(r => {
         const cls = r.status === "PRESENT" ? "b-present" : "b-late";
-        const idBadge = r.identity_type === "UNKNOWN" ? `<span class="badge b-unk">${r.display_usn}</span>` : r.display_usn;
+        const idBadge = r.identity_type === "UNKNOWN" ? `<span class="badge b-unk">${r.display_usn} • TRACKED</span>` : r.display_usn;
         return `
           <tr>
             <td>${idBadge}</td>

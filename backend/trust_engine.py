@@ -366,14 +366,15 @@ def record_spoof_proxy_attempt(
         "SELECT usn, full_name FROM students WHERE student_id = ?",
         (student_id,),
     ).fetchone()
+    usn = student_row["usn"] if student_row else student_id
     label = (
-        f"{student_row['full_name']} ({student_row['usn']})"
+        f"{student_row['full_name']} ({usn})"
         if student_row
         else student_id
     )
     alert_msg = (
-        f"Proxy Spoof Blocked for {label}: reason={spoof_reason}, "
-        f"liveness={liveness_score:.2f}, match={similarity:.2f}. "
+        f"[HIGH PRIORITY] Proxy Spoof Blocked for {label} [USN={usn}]: "
+        f"spoof_reason={spoof_reason}, liveness={liveness_score:.2f}, match={similarity:.2f}. "
         f"Trust score updated from {trust_result['previous_score']} to {trust_result['new_score']}."
     )
     conn.execute(

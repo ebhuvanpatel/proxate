@@ -529,7 +529,9 @@ def _handle_student_match(
         "unknown_id": None,
         "similarity": round(max(0.0, student_sim), 4),
         "attendance_status": att_status,
+        "action": attendance_action,
         "attendance_action": attendance_action,
+        "warning": None,
         "shield_used": shield_used,
         "golden_sample_updated": golden_updated,
         "trust_score": trust_summary["trust_score"],
@@ -650,7 +652,9 @@ def _handle_existing_unknown_match(
         "unknown_id": unknown_id,
         "similarity": round(max(0.0, unknown_sim), 4),
         "attendance_status": att_status,
+        "action": attendance_action,
         "attendance_action": attendance_action,
+        "warning": None,
         "shield_used": False,
         "golden_sample_updated": False,
         "unknown_angle_added": angle_added,
@@ -700,7 +704,7 @@ def process_attendance_scan(
             motion_sample = extract_motion_sample(frame, det["bbox"], det["landmarks"])
             track = _acquire_or_create_track(det["bbox"], motion_sample, now_mono)
 
-            # 1. Passive Multi-Signal Anti-Spoofing check
+            # 1. Passive Multi-Signal Anti-Spoofing check (requires >= LIVENESS_MIN_FRAMES)
             liveness = evaluate_liveness(
                 frame,
                 det["bbox"],
@@ -708,11 +712,78 @@ def process_attendance_scan(
                 track_history=track["motion_history"],
             )
             probe_emb = extract_embedding(frame, det["face_row"])
-
             best_student, student_sim = _match_identity(probe_emb, student_gallery)
 
+            if liveness.get("verifying"):
+                # Buffer clear unmatched samples while collecting 3 frames for 3D liveness
+                if (
+                    (best_student is None or student_sim < config.MATCH_THRESHOLD)
+                    and _passes_new_id_clarity(det)
+                ):
+                    best_unk_pre, unk_sim_pre = _match_identity(probe_emb, unknown_gallery)
+                    if best_unk_pre is None or unk_sim_pre < config.UNKNOWN_MATCH_THRESHOLD:
+                        with _track_lock:
+                            window = float(config.NEW_ID_CONFIRMATION_WINDOW_SECS)
+                            recent_samples = [
+                                s for s in track["pending_clear_samples"]
+                                if (now_mono - s["ts"]) <= window
+                            ]
+                            if recent_samples:
+                                prev_centroid = compute_l2_centroid([s["emb"] for s in recent_samples])
+                                if (
+                                    prev_centroid is not None
+                                    and compute_cosine_similarity(probe_emb, prev_centroid)
+                                    < config.UNKNOWN_MATCH_THRESHOLD
+                                ):
+                                    recent_samples = []
+                            recent_samples.append(
+                                {
+                                    "ts": now_mono,
+                                    "emb": probe_emb,
+                                    "conf": float(det["confidence"]),
+                                    "qual": float(quality["quality_score"]),
+                                }
+                            )
+                            track["pending_clear_samples"] = recent_samples
+
+                results.append(
+                    {
+                        "identity_type": "VERIFYING_LIVENESS",
+                        "student_id": None,
+                        "usn": None,
+                        "name": None,
+                        "section": None,
+                        "unknown_id": None,
+                        "similarity": round(max(0.0, student_sim), 4),
+                        "attendance_status": None,
+                        "action": "VERIFYING_LIVENESS",
+                        "attendance_action": "VERIFYING_LIVENESS",
+                        "warning": None,
+                        "liveness_frames": len(track["motion_history"]),
+                        "liveness_required_frames": config.LIVENESS_MIN_FRAMES,
+                        "liveness_pending": True,
+                        "shield_used": False,
+                        "golden_sample_updated": False,
+                        "is_live": None,
+                        "spoof_blocked": False,
+                        "liveness": liveness,
+                        "bbox": det["bbox"],
+                        "landmarks": det["landmarks"],
+                        "detection_confidence": det["confidence"],
+                        "quality": quality,
+                    }
+                )
+                continue
+
             if not liveness["is_live"]:
-                # Fake Proxy Enforcement: block attendance, block golden update, penalize if matched
+                # Fake Proxy Enforcement: block attendance, clear track lock, penalize if matched
+                with _track_lock:
+                    track["identity_type"] = None
+                    track["identity_id"] = None
+                    track["identity_meta"] = None
+                    track["identity_locked_at"] = 0.0
+                    track["pending_clear_samples"].clear()
+
                 spoof_reason = str(liveness.get("spoof_reason") or "spoof_detected")
                 trust_penalty_payload: Optional[dict[str, Any]] = None
                 matched_sid = None
@@ -749,12 +820,16 @@ def process_attendance_scan(
                         "identity_type": "SPOOF_BLOCKED",
                         "student_id": matched_sid,
                         "usn": matched_usn,
+                        "matched_student": matched_usn,
                         "name": matched_name,
                         "section": best_student["section"] if (best_student and matched_sid) else None,
                         "unknown_id": None,
                         "similarity": round(max(0.0, student_sim), 4),
                         "attendance_status": None,
+                        "action": "PROXY_SPOOF_BLOCKED",
                         "attendance_action": "PROXY_SPOOF_BLOCKED",
+                        "warning": True,
+                        "spoof_reason": spoof_reason,
                         "shield_used": False,
                         "golden_sample_updated": False,
                         "is_live": False,
@@ -876,7 +951,9 @@ def process_attendance_scan(
                         "unknown_id": None,
                         "similarity": round(max(0.0, student_sim), 4),
                         "attendance_status": None,
+                        "action": "SKIPPED_UNCLEAR",
                         "attendance_action": "SKIPPED_UNCLEAR",
+                        "warning": None,
                         "shield_used": False,
                         "golden_sample_updated": False,
                         "is_live": True,
@@ -928,7 +1005,9 @@ def process_attendance_scan(
                         "unknown_id": None,
                         "similarity": round(max(0.0, unknown_sim), 4),
                         "attendance_status": None,
+                        "action": "VERIFYING_SILENT",
                         "attendance_action": "VERIFYING_SILENT",
+                        "warning": None,
                         "pending_frames": pending_count,
                         "required_frames": config.CLEAR_FRAMES_REQUIRED_FOR_NEW_ID,
                         "shield_used": False,
@@ -949,7 +1028,9 @@ def process_attendance_scan(
                 confirmed_samples = list(track["pending_clear_samples"])
                 track["pending_clear_samples"] = []
 
-            avg_emb = compute_l2_centroid([s["emb"] for s in confirmed_samples]) or probe_emb
+            avg_emb = compute_l2_centroid([s["emb"] for s in confirmed_samples])
+            if avg_emb is None:
+                avg_emb = probe_emb
             best_stu_c, stu_sim_c = _match_identity(avg_emb, student_gallery)
             if best_stu_c is not None and stu_sim_c >= config.MATCH_THRESHOLD:
                 with _track_lock:
@@ -1087,7 +1168,9 @@ def process_attendance_scan(
                     "unknown_id": unknown_id,
                     "similarity": 1.0,
                     "attendance_status": att_status,
+                    "action": "MARKED_NEW_UNKNOWN",
                     "attendance_action": "MARKED_NEW_UNKNOWN",
+                    "warning": None,
                     "shield_used": False,
                     "golden_sample_updated": False,
                     "is_live": True,
@@ -1101,7 +1184,13 @@ def process_attendance_scan(
             )
 
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-    return {
+
+    spoof_det = next(
+        (d for d in results if d.get("action") == "PROXY_SPOOF_BLOCKED"),
+        None,
+    )
+
+    response_payload: dict[str, Any] = {
         "class": {
             "id": int(class_row["id"]),
             "subject_name": class_row["subject_name"],
@@ -1114,6 +1203,20 @@ def process_attendance_scan(
         "frame_size": {"width": img_w, "height": img_h},
         "latency_ms": latency_ms,
     }
+
+    if spoof_det is not None:
+        response_payload["action"] = "PROXY_SPOOF_BLOCKED"
+        response_payload["warning"] = True
+        response_payload["spoof_reason"] = spoof_det.get("spoof_reason")
+        response_payload["matched_student"] = spoof_det.get("matched_student")
+    elif results:
+        response_payload["action"] = results[0].get("action")
+        response_payload["warning"] = None
+    else:
+        response_payload["action"] = "NO_FACE"
+        response_payload["warning"] = None
+
+    return response_payload
 
 
 def find_matching_unknown(

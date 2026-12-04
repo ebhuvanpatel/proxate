@@ -71,7 +71,9 @@ def _assess_pose(landmarks: dict[str, list[float]]) -> tuple[float, float, bool]
     """Compute eye-line roll (degrees) and eye-to-nose yaw asymmetry from 5 landmarks."""
     rx, ry = landmarks["right_eye"]
     lx, ly = landmarks["left_eye"]
-    nx, _ny = landmarks["nose"]
+    nx, ny = landmarks["nose"]
+    mrx, mry = landmarks["mouth_right"]
+    mlx, mly = landmarks["mouth_left"]
 
     dx = lx - rx
     dy = ly - ry
@@ -82,9 +84,14 @@ def _assess_pose(landmarks: dict[str, list[float]]) -> tuple[float, float, bool]
     d_left = abs(nx - lx)
     yaw_asymmetry = abs(d_left - d_right) / eye_span
 
+    mid_eye_y = 0.5 * (ry + ly)
+    mid_mouth_y = 0.5 * (mry + mly)
+    invalid_vertical_order = mid_mouth_y <= mid_eye_y or ny < mid_eye_y - eye_span * 0.15
+
     poor_pose = (
         roll_deg > config.MAX_ROLL_DEGREES
         or yaw_asymmetry > config.MAX_YAW_ASYMMETRY
+        or invalid_vertical_order
     )
     return round(roll_deg, 2), round(yaw_asymmetry, 4), poor_pose
 
@@ -127,10 +134,13 @@ def _assess_face_quality(
 
     blur_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
     brightness = float(np.mean(gray))
+    contrast_std = float(np.std(gray))
 
     too_blurry = blur_score < config.MIN_BLUR_VARIANCE
     poor_lighting = (
-        brightness < config.MIN_BRIGHTNESS or brightness > config.MAX_BRIGHTNESS
+        brightness < config.MIN_BRIGHTNESS
+        or brightness > config.MAX_BRIGHTNESS
+        or contrast_std < 12.0
     )
 
     flags: list[str] = []
@@ -171,6 +181,7 @@ def _assess_face_quality(
         "poor_pose": poor_pose,
         "blur_score": round(blur_score, 2),
         "brightness": round(brightness, 2),
+        "contrast_std": round(contrast_std, 2),
         "roll_deg": roll_deg,
         "yaw_asymmetry": yaw_asymmetry,
         "quality_score": quality_score,
@@ -219,6 +230,9 @@ def detect_faces(frame: np.ndarray) -> list[dict[str, Any]]:
         x, y, w, h = (int(round(v)) for v in face_row[0:4])
         det_conf = float(face_row[14])
 
+        if w < 20 or h < 20 or x + w <= 0 or y + h <= 0 or x >= orig_w or y >= orig_h:
+            continue
+
         landmarks = {
             "right_eye": [round(float(face_row[4]), 1), round(float(face_row[5]), 1)],
             "left_eye": [round(float(face_row[6]), 1), round(float(face_row[7]), 1)],
@@ -226,6 +240,15 @@ def detect_faces(frame: np.ndarray) -> list[dict[str, Any]]:
             "mouth_right": [round(float(face_row[10]), 1), round(float(face_row[11]), 1)],
             "mouth_left": [round(float(face_row[12]), 1), round(float(face_row[13]), 1)],
         }
+
+        eye_span = math.hypot(
+            landmarks["left_eye"][0] - landmarks["right_eye"][0],
+            landmarks["left_eye"][1] - landmarks["right_eye"][1],
+        )
+        mid_eye_y = 0.5 * (landmarks["right_eye"][1] + landmarks["left_eye"][1])
+        mid_mouth_y = 0.5 * (landmarks["mouth_right"][1] + landmarks["mouth_left"][1])
+        if eye_span < 5.0 or mid_mouth_y <= mid_eye_y:
+            continue
 
         quality = _assess_face_quality(frame, (x, y, w, h), landmarks, det_conf)
         results.append(
@@ -290,6 +313,8 @@ def compute_cosine_similarity(emb1: np.ndarray, emb2: np.ndarray) -> float:
         return 0.0
 
     similarity = float(np.dot(v1, v2) / denom)
+    if not math.isfinite(similarity):
+        return 0.0
     return max(-1.0, min(1.0, similarity))
 
 
